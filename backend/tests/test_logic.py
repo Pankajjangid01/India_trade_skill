@@ -134,6 +134,15 @@ class GateTest(unittest.TestCase):
         late = dict(SIG, bar_close_ist="14:10")
         self.assertEqual(paper.gate(late, at("14:20"), CFG, ctx())[0], "ENTRY_CUTOFF")
 
+    def test_a_stale_signal_says_why_it_was_seen_late(self):
+        started_after = ctx(engine_started_ist=at("13:58", 30).isoformat())
+        self.assertIn("the engine started at 13:58:30, after this bar closed",
+                      paper.gate(SIG, at("13:59", 0), CFG, started_after)[1])
+        running = ctx(engine_started_ist=at("09:05", 0).isoformat())
+        self.assertIn("the engine was running (since 09:05:00) but this bar's data came in 240 s after its close",
+                      paper.gate(SIG, at("13:59", 0), CFG, running)[1])
+        self.assertIn("the engine was not watching then", paper.gate(SIG, at("13:59", 0), CFG, ctx())[1])
+
     def test_limits_and_conflicts(self):
         now = at("13:55", 4)
         open_t = [{"id": "P1", "symbol": "NIFTY", "strategy": "EMA_PULLBACK", "direction": "bearish"}]
@@ -296,7 +305,9 @@ class SimulatedDayTest(unittest.TestCase):
         closed = e.store.trades(DAY, "CLOSED")
         self.assertEqual(len(closed), 1)
         self.assertEqual(closed[0]["exit_reason"], "TARGET_PREMIUM")
-        self.assertAlmostEqual(closed[0]["gross_pnl"], (241.0 - 150.5) * 65)
+        # sold at the estimated bid: the 241.00 LTP less half the pick's 0.67% spread, down to the tick
+        self.assertEqual(closed[0]["exit_price"], 240.15)
+        self.assertAlmostEqual(closed[0]["gross_pnl"], (240.15 - 150.5) * 65)
         st = e.store.stats(DAY, ["ORB", "EMA_PULLBACK"])
         self.assertEqual((st["ORB"]["win_rate"], st["ORB"]["completed"], st["EMA_PULLBACK"]["entry_cutoff"]), (100.0, 1, 1))
 
@@ -323,6 +334,65 @@ class SimulatedDayTest(unittest.TestCase):
         self.assertEqual(e2.store.stats(DAY, ["ORB"])["ORB"]["losses"], 1)
         self.assertEqual(e2.store.stats(DAY, ["ORB"])["ORB"]["completed"], 2)
         e2.store.db.close()
+
+    def test_demo_mode_raises_the_limits_and_leaves_the_saved_ones(self):
+        from app import engine as E
+        cfg = dict(self.cfg, account=dict(self.cfg["account"], max_trades_per_day=3, max_daily_loss_pct=2.0,
+                                          max_consecutive_losses=3))
+        self.assertIs(E.demo_cfg(cfg), cfg)                                      # off: nothing changes
+        on = dict(cfg, paper=dict(cfg.get("paper") or {}, demo_mode=True))
+        d = E.demo_cfg(on)
+        self.assertEqual({k: d["account"][k] for k in E.DEMO_ACCOUNT},
+                         {"max_trades_per_day": 30, "max_daily_loss_pct": 10.0, "max_consecutive_losses": 10})
+        self.assertEqual(d["account"]["risk_per_trade_pct"], cfg["account"]["risk_per_trade_pct"])   # sizing as is
+        self.assertEqual(d["strategies"]["ORB"]["max_trades_per_day"], 6)
+        self.assertEqual(on["account"]["max_trades_per_day"], 3)                 # the saved settings stay
+        big = dict(on, account=dict(on["account"], max_trades_per_day=40))
+        self.assertEqual(E.demo_cfg(big)["account"]["max_trades_per_day"], 40)  # never below the user's own
+        busy = ctx(trades_today=2, strategy_trades_today=2, s=strat.strategy_cfg(cfg, "ORB"))
+        self.assertEqual(paper.gate(SIG, at("13:55", 3), cfg, busy)[0], "REJECTED")      # ORB's 2 a day
+        busy.update(s=strat.strategy_cfg(d, "ORB"))
+        self.assertEqual(paper.gate(SIG, at("13:55", 3), d, busy)[0], "EXECUTE")         # demo: 6 a day
+
+    def test_the_trailing_stop_follows_closed_bars_and_never_loosens(self):
+        self.assertEqual(paper.estimated_bid(100.0, None), 100.0)
+        self.assertEqual(paper.estimated_bid(100.03, 0.5), 99.75)               # 100.03 x 0.9975, down to the tick
+        e = self.eng
+        orb = dict((self.cfg.get("strategies") or {}).get("ORB") or {}, trail_trigger_r=1.0, trail_r=1.0)
+        cfg = dict(self.cfg, strategies=dict(self.cfg.get("strategies") or {}, ORB=orb))
+        self.run_at(at("13:55", 3), e.process, dict(SIG), cfg)                  # long 25,900, stop 25,850: 1R = 50
+        tid = e.store.open_trades()[0]["id"]
+        sig_bar = {"start_ist": "13:50", "open": 25890.0, "high": 25901.0, "low": 25880.0, "close": 25900.0}
+        e.bars["NIFTY"] = [sig_bar, {"start_ist": "13:55", "open": 25902.0, "high": 25960.0, "low": 25898.0,
+                                     "close": 25950.0}]                          # best 25,960: +1.16R from the 25,902 fill
+        e.market["NIFTY"] = {"ltp": 25950.0}
+        with mock.patch.object(e, "prices", lambda tb, now: {"999": (170.0, "feed", 0.1)}):
+            self.run_at(at("14:00", 30), e.monitor, at("14:00", 30), cfg)
+            self.assertEqual(e.store.trade(tid)["stop_underlying"], 25910.0)    # 25,960 - 1R
+            e.bars["NIFTY"].append({"start_ist": "14:00", "open": 25950.0, "high": 25940.0, "low": 25915.0,
+                                    "close": 25920.0})
+            self.run_at(at("14:05", 30), e.monitor, at("14:05", 30), cfg)
+            self.assertEqual(e.store.trade(tid)["stop_underlying"], 25910.0)    # a lower high never loosens it
+            e.market["NIFTY"] = {"ltp": 25905.0}
+            self.run_at(at("14:06"), e.monitor, at("14:06"), cfg)
+        t = e.store.trade(tid)
+        self.assertEqual((t["status"], t["exit_reason"]), ("CLOSED", "TRAIL_STOP"))
+        self.assertEqual(e.store.signal(t["signal_id"])["stop_underlying"], 25850.0)   # the signal keeps the original
+
+    def test_premium_paths_are_saved_after_the_close(self):
+        e = self.eng
+        self.run_at(at("13:55", 3), e.process, dict(SIG), self.cfg)
+        st = smart.TickStore(smart.trader_paths(self.dir)["db"])
+        t0 = int(at("13:56", 1).timestamp() * 1000)
+        for k, px in enumerate((151.0, 153.5, 149.0)):
+            st.add({"token": "999", "exchange_type": 2, "exch_ms": t0 + k * 60000, "ltp": px}, t0 + k * 60000)
+        st.flush()
+        st.close()
+        e.save_premium_paths()
+        doc = smart.read_json(os.path.join(self.dir, "state", "premium_paths", DAY + ".json"))
+        (rec,) = doc.values()
+        self.assertEqual((rec["tradingsymbol"], rec["entry_price"]), ("NIFTY01DEC2625900CE", 150.5))
+        self.assertEqual([b[4] for b in rec["bars_1m"]], [151.0, 153.5, 149.0])
 
 
 class AuthTest(unittest.TestCase):

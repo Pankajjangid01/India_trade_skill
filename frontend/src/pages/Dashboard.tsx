@@ -8,7 +8,7 @@ import { OiPcrPanel } from "../components/oipcr";
 export const Dashboard = () => {
   const { snap } = useTraderStore();
   if (!snap) return <p className="text-slate-500">Loading backend state…</p>;
-  const { engine: e, angel: a, config: c } = snap;
+  const { engine: e, angel: a, config: c, capabilities: caps } = snap;
   const names = Object.fromEntries(snap.strategies.map((s) => [s.key, s.name]));
   const realised = Object.values(snap.stats_today).reduce((x, s) => x + s.net_pnl, 0);
   const hm = timeIST(snap.server_time_ist).slice(0, 5);
@@ -21,7 +21,7 @@ export const Dashboard = () => {
           <h1 className="text-2xl font-bold text-slate-900">Dashboard</h1>
           <p className="text-slate-500 text-sm">
             {snap.today} • {timeIST(snap.server_time_ist)} IST • entries {c.entry_start}–{c.entry_cutoff}, flat by {c.flat_by} •
-            auto paper-execute {c.auto_execute ? "on" : "off"}
+            auto paper-execute {c.auto_execute ? "on" : "off"}{c.demo_mode ? " • demo mode (higher limits)" : ""}
           </p>
         </div>
         <EngineControl />
@@ -33,6 +33,13 @@ export const Dashboard = () => {
         <AlertBanner type="warning" message={`After the ${c.entry_cutoff} IST entry cutoff: signals are still recorded, no new paper trades; open trades keep their stops and targets.`} />
       )}
       {e.last_error && <AlertBanner type="error" message={`Last engine error: ${e.last_error}`} />}
+      {e.running && caps && caps.missing.length > 0 && (
+        <AlertBanner type="warning" message={
+          (caps.missing.includes("quote_options") ? "Option quotes are not confirmed on this Angel One account yet: every signal is rejected at the option pick. " : "") +
+          (caps.missing.includes("stream") ? "The live stream is not confirmed: no WebSocket feed, prices come from REST quotes and bars from getCandleData (a bar can come in minutes late). " : "") +
+          `The engine runs in-setup probe by itself from 09:00, every 5 minutes until confirmed: ${caps.probe_running ? "running now" :
+            caps.last_probe ? `last run ${timeIST(caps.last_probe.started_ist)} (${caps.last_probe.ok ? "finished" : "failed"}: ${caps.last_probe.reason})` : "not run yet"}.`} />
+      )}
       {a.last_error && <AlertBanner type="error" message={`Angel One: ${a.last_error}`} />}
 
       <div className="grid grid-cols-2 lg:grid-cols-6 gap-4 mb-6">
@@ -42,7 +49,8 @@ export const Dashboard = () => {
         <StatCard title="Angel One" value={a.logged_in ? "Logged in" : "Offline"} valueClass={a.logged_in ? "text-green-600" : "text-red-600"}
           sub={a.session_date ? `session ${a.session_date}` : a.last_error || "—"} />
         <StatCard title="Live feed (WebSocket)" value={a.feed.connected ? "Connected" : "Down"} valueClass={a.feed.connected ? "text-green-600" : "text-red-600"}
-          sub={`${a.feed.ticks.toLocaleString("en-IN")} ticks • ${a.feed.reconnects} reconnects • ${a.feed.restarts} restarts`} />
+          sub={a.feed.connected ? `${a.feed.ticks.toLocaleString("en-IN")} ticks • ${a.feed.reconnects} reconnects • ${a.feed.restarts} restarts`
+            : `${a.feed.note || a.feed.last_error || (e.phase === "closed" ? "off outside 09:00–15:45" : "starting")} • REST fallback for prices and bars`} />
         <StatCard title="Realised P&L today" value={inr(realised, true)} valueClass={pnlClass(realised)} sub="net of charges, closed trades" />
         <StatCard title="Unrealised P&L" value={inr(snap.unrealized_net, true)} valueClass={pnlClass(snap.unrealized_net)} sub={`${snap.open_trades.length} open paper trade(s)`} />
       </div>
@@ -55,7 +63,7 @@ export const Dashboard = () => {
                 <span className="font-semibold">{m.symbol}</span>
                 <span className="flex gap-1">
                   {m.expiry_today && <Badge tone="amber">expiry today</Badge>}
-                  <Badge tone={m.stale ? "red" : "green"}>{m.stale ? "stale" : m.source}</Badge>
+                  <Badge tone={m.stale ? "red" : m.source === "feed" ? "green" : "amber"}>{m.stale ? "stale" : m.source === "quote" ? "REST quote" : m.source}</Badge>
                 </span>
               </div>
               <p className="text-2xl font-bold mt-1">{num(m.ltp)}</p>
@@ -63,8 +71,9 @@ export const Dashboard = () => {
                 {m.change == null ? "prev close —" : `${m.change > 0 ? "+" : ""}${num(m.change)} (${num(m.change_pct)}%)`}
               </p>
               <p className="text-xs text-slate-400 mt-1">
-                tick {m.age_sec ?? "—"} s old • {m.bars ?? 0} closed 5-min bars ({m.bars_source || "—"}), last {m.last_bar_ist || "—"}
+                tick {m.age_sec ?? "—"} s old • {m.bars ?? 0} closed 5-min bars ({m.bars_source === "candles" ? "REST getCandleData" : m.bars_source === "feed" ? "live feed" : m.bars_source || "—"}), last {m.last_bar_ist || "—"}
               </p>
+              {m.bars_note && <p className="text-xs text-amber-600 mt-1">{m.bars_note}</p>}
             </div>
           ))}
           {snap.market.length === 0 && <p className="text-sm text-slate-500">No market data yet ({e.running ? e.phase_reason : "engine stopped"}).</p>}

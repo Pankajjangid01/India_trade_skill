@@ -21,13 +21,24 @@ const FIELDS: Record<string, [string, string, string][]> = {
   exit: [["max_premium_loss_pct", "Premium stop (% below entry)", "number"]],
 };
 
+// The fields of `now` that differ from `was`: Save sends only what was edited, so a strategy's untouched settings
+// keep following its defaults (sending every shown value pinned each default into config.json, and a later
+// default never reached that PC).
+const edited = (now: any, was: any) =>
+  Object.fromEntries(Object.entries(now || {}).filter(([k, v]) => JSON.stringify(v) !== JSON.stringify((was || {})[k])));
+
 export const SettingsPage = () => {
   const [s, setS] = useState<any>(null);
+  const [loaded, setLoaded] = useState<any>(null);
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [saving, setSaving] = useState(false);
+  const show = (x: any) => {
+    setS(x);
+    setLoaded(x);
+  };
 
   useEffect(() => {
-    api.settings().then(setS).catch((e) => setMsg({ ok: false, text: e.message }));
+    api.settings().then(show).catch((e) => setMsg({ ok: false, text: e.message }));
   }, []);
 
   if (!s) return msg ? <p className="text-red-600">{msg.text}</p> : <p className="text-slate-500">Loading settings…</p>;
@@ -42,11 +53,20 @@ export const SettingsPage = () => {
     setSaving(true);
     setMsg(null);
     try {
+      const body: Record<string, any> = {};
+      for (const sec of ["account", "session", "exit", "paper"]) {
+        const c = edited(s[sec], loaded[sec]);
+        if (Object.keys(c).length) body[sec] = c;
+      }
       const strategies = Object.fromEntries(
-        Object.entries(s.strategies).map(([k, v]: any) => [k, Object.fromEntries(Object.entries(v).filter(([f]) => f !== "name"))]),
+        Object.keys(s.strategies).map((k) => [k, edited(s.strategies[k], loaded.strategies[k])]).filter(([, c]) => Object.keys(c).length),
       );
-      const saved = await api.saveSettings({ account: s.account, session: s.session, exit: s.exit, paper: s.paper, strategies });
-      setS(saved);
+      if (Object.keys(strategies).length) body.strategies = strategies;
+      if (!Object.keys(body).length) {
+        setMsg({ ok: true, text: "Nothing changed." });
+        return;
+      }
+      show(await api.saveSettings(body));
       setMsg({ ok: true, text: "Saved by the backend. The engine applies it from its next cycle." });
     } catch (e: any) {
       setMsg({ ok: false, text: e.message });
@@ -105,6 +125,11 @@ export const SettingsPage = () => {
             <label className="block text-sm text-slate-700 mb-3">
               <input type="checkbox" checked={!!s.paper.auto_execute} onChange={(e) => set("paper", "auto_execute", e.target.checked)} className="mr-2" />
               Auto-execute executable signals as paper trades (real orders are never placed)
+            </label>
+            <label className="block text-sm text-slate-700 mb-3">
+              <input type="checkbox" checked={!!s.paper.demo_mode} onChange={(e) => set("paper", "demo_mode", e.target.checked)} className="mr-2" />
+              Demo mode: higher limits so the strategies trade more (30 trades a day, 6 per strategy, daily loss 10%, 10 losses in a row;
+              never below your limits above, which stay as saved). Lot sizing is unchanged.
             </label>
             <div className="flex gap-4 text-sm">
               {["NIFTY", "SENSEX", "BANKNIFTY"].map((sym) => (

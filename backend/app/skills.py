@@ -143,6 +143,9 @@ COMMANDS = {
                                        ("universe", "the F&O universe for the scans"))},
     "in-news": {"run": (_news, ["news.json"], "headlines, events, the ban list and ASM/GSM flags")},
     "in-alerts": {"check": (lambda a: ["check"], [], "alerts on the trades you filled by hand (in-ticket)")},
+    "in-setup": {"probe": (lambda a: ["probe"], ["state/capabilities.json"],
+                           "confirm this account's option quotes and live stream (09:00 to 15:45; the engine runs it "
+                           "by itself until both are confirmed)")},
     "in-ticket": {"show": (lambda a: ["show"] + ([_match(a["id"], TICKET, "ticket id")] if a.get("id") else []),
                            ["orders.json"], "today's tickets to type by hand"),
                   "fill": (_ticket_levels("fill"), ["orders.json"], "record the fill of a ticket"),

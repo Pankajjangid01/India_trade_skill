@@ -173,6 +173,7 @@ class Exit(BaseModel):
 
 class Paper(BaseModel):
     auto_execute: Optional[bool] = None
+    demo_mode: Optional[bool] = None        # engine.DEMO_ACCOUNT / DEMO_STRATEGY_TRADES while on
     symbols: Optional[List[str]] = None
 
     @field_validator("symbols")
@@ -194,7 +195,8 @@ class SettingsIn(BaseModel):
 
 def settings_view(cfg):
     return {"account": cfg.get("account") or {}, "session": cfg.get("session") or {}, "exit": cfg.get("exit") or {},
-            "paper": {"auto_execute": True, "symbols": ["NIFTY", "SENSEX", "BANKNIFTY"], **(cfg.get("paper") or {})},
+            "paper": {"auto_execute": True, "demo_mode": False, "symbols": ["NIFTY", "SENSEX", "BANKNIFTY"],
+                      **(cfg.get("paper") or {})},
             "strategies": {k: {"name": v["name"], **strategy_cfg(cfg, k)} for k, v in STRATEGIES.items()}}
 
 
@@ -208,6 +210,10 @@ def clean_strategy(key, vals):
         if k not in defaults:
             raise HTTPException(422, "%s has no setting %s" % (key, k))
         want = type(defaults[k])
+        if want is bool and isinstance(v, str):           # bool("false") is True: read the word
+            if v.strip().lower() not in ("true", "false", "1", "0"):
+                raise HTTPException(422, "%s.%s must be true or false" % (key, k))
+            v = v.strip().lower() in ("true", "1")
         try:
             v = want(v) if want is not bool else bool(v)
         except (TypeError, ValueError):

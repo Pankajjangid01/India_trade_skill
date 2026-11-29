@@ -150,7 +150,13 @@ export interface Snapshot {
       last_error: string | null;
       updated_ist: string | null;
       restarts: number;
+      note?: string | null;
     };
+  };
+  capabilities?: {
+    missing: string[];
+    probe_running: boolean;
+    last_probe: { ok: boolean | null; reason: string | null; started_ist: string | null } | null;
   };
   market: {
     symbol: string;
@@ -165,6 +171,7 @@ export interface Snapshot {
     bars_source?: string | null;
     bars?: number;
     last_bar_ist?: string | null;
+    bars_note?: string | null;
     hybrid?: Hybrid | null;
     oi_pcr?: OiPcr | null;
   }[];
@@ -173,6 +180,7 @@ export interface Snapshot {
     entry_cutoff: string;
     flat_by: string;
     auto_execute: boolean;
+    demo_mode?: boolean;
     symbols: string[];
     capital_inr: number | null;
   };

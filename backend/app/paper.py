@@ -15,7 +15,8 @@ FRESH_SIGNAL_SEC = 150      # a signal is only traded if its bar closed this rec
 
 def gate(sig, now, cfg, ctx):
     """(status, reason) before any broker call. ctx: open_trades, trades_today, strategy_trades_today,
-    realized_today, losses_in_a_row, underlying_ltp, auto_execute, strategy settings `s`."""
+    realized_today, losses_in_a_row, underlying_ltp, auto_execute, strategy settings `s`, engine_started_ist
+    (ISO time the engine started: a stale signal says whether the engine was down or the bar data came in late)."""
     sess, acct = cfg.get("session") or {}, cfg.get("account") or {}
     start, cutoff = sess.get("entry_start", "09:30"), sess.get("entry_end", "14:00")
     hm = now.strftime("%H:%M")
@@ -24,8 +25,16 @@ def gate(sig, now, cfg, ctx):
     if age > FRESH_SIGNAL_SEC:
         if sig["bar_close_ist"] >= cutoff:
             return "ENTRY_CUTOFF", "after the %s entry cutoff (seen late, at %s)" % (cutoff, now.strftime("%H:%M:%S"))
-        return "REJECTED", "stale: the bar closed at %s, first seen at %s (the engine was not watching then)" % (
-            sig["bar_close_ist"], now.strftime("%H:%M:%S"))
+        started = ctx.get("engine_started_ist")
+        if not started:
+            why = "the engine was not watching then"
+        elif datetime.datetime.fromisoformat(started) >= closed_at:
+            why = "the engine started at %s, after this bar closed" % started[11:19]
+        else:   # running since before the close: the bar's data (index bar or LORENTZIAN's futures bar) came in late
+            why = "the engine was running (since %s) but this bar's data came in %d s after its close" % (
+                started[11:19], age)
+        return "REJECTED", "stale: the bar closed at %s, first seen at %s (%s)" % (
+            sig["bar_close_ist"], now.strftime("%H:%M:%S"), why)
     if hm >= cutoff:
         return "ENTRY_CUTOFF", "after the %s IST entry cutoff: recorded, no new trade" % cutoff
     if hm < start:
@@ -70,6 +79,16 @@ def premium_plan(entry, inst, cfg, target_r):
         raise ValueError("premium %s too small for a %s%% stop" % (prem, loss))
     ptarget = smart.round_tick(prem + Decimal(str(target_r)) * (prem - pstop), tick)
     return float(pstop), float(ptarget)
+
+
+def estimated_bid(ltp, spread_pct, tick=0.05):
+    """A paper exit's price: a real sell gets the bid, and the feed carries no bid, so the LTP less half the spread the
+    pick measured at entry ((ask - bid) / mid, in %), rounded down to the tick. The LTP when no spread is known."""
+    if ltp is None or not spread_pct or spread_pct <= 0:
+        return ltp
+    t = Decimal(str(tick or 0.05))
+    bid = smart.round_tick(Decimal(str(ltp)) * (1 - Decimal(str(spread_pct)) / 200), t, "down")
+    return max(float(bid), float(t))
 
 
 def sizing(entry, pstop, inst, cfg, ch):

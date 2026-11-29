@@ -92,6 +92,17 @@ class Store:
                             "meta = coalesce(?, meta) WHERE id = ?",
                             (status, reason, trade_id, json.dumps(meta) if meta else None, sid))
 
+    def fail_unfinished(self, opening, reason):
+        """Signals still EXECUTABLE with the `opening` reason and no trade (the process stopped mid-entry) become
+        REJECTED with `reason`. Returns how many."""
+        with self.lock, self.db:
+            return self.db.execute("UPDATE signals SET status = 'REJECTED', reason = ? WHERE status = 'EXECUTABLE' "
+                                   "AND reason = ? AND trade_id IS NULL", (reason, opening)).rowcount
+
+    def signal(self, sid):
+        rows = self._rows("SELECT * FROM signals WHERE id = ?", (sid,))
+        return rows[0] if rows else None
+
     def signals(self, date, limit=500):
         return self._rows("SELECT * FROM signals WHERE date = ? ORDER BY detected_at DESC, bar_close_ist DESC LIMIT ?",
                           (date, limit))
@@ -112,6 +123,12 @@ class Store:
             self.db.execute("UPDATE trades SET ltp = coalesce(?, ltp), ltp_time = coalesce(?, ltp_time), "
                             "underlying_ltp = coalesce(?, underlying_ltp) WHERE id = ? AND status = 'OPEN'",
                             (ltp, ltp_time, underlying_ltp, tid))
+
+    def set_stop(self, tid, stop_underlying):
+        """The trailing stop's new index stop (the signal keeps the original)."""
+        with self.lock, self.db:
+            self.db.execute("UPDATE trades SET stop_underlying = ? WHERE id = ? AND status = 'OPEN'",
+                            (stop_underlying, tid))
 
     def close_trade(self, tid, price, when, reason, gross, charges, net):
         """True only for the call that actually closed it."""

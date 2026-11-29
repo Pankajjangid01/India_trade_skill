@@ -93,10 +93,13 @@ STRATEGIES = {
                             "pcr_bear": 0.85, "swing_bars": 3, "min_risk_pct": 0.05, "max_risk_pct": 0.6,
                             "target_r": 2.0, "max_trades_per_day": 2}},
     # standalone, app/lorentzian.py: the original indicator's settings, then the added volume rules, then the
-    # paper trade's own stop (the indicator has none) and limits
+    # paper trade's own stop (the indicator has none) and limits. Defaults from the 2026-11 NIFTY sweep (3,500+
+    # configurations, 120 days): 16 neighbours over 1,000 bars, RVOL as the 6th feature, no volume filter. It made
+    # +11.4R in 117 trades, profitable in 11 of 12 ten-day blocks, and all 51 one-setting neighbours stayed
+    # profitable. The indicator's own 8 / 2000 with the volume filter on lost 4.9R.
     "LORENTZIAN": {"name": "Machine Learning: Lorentzian Classification",
-                   "defaults": {"enabled": False, "symbols": "NIFTY", "source": "hlc3", "neighbors_count": 8,
-                                "max_bars_back": 2000, "feature_count": 5, "color_compression": 1,
+                   "defaults": {"enabled": False, "symbols": "NIFTY", "source": "hlc3", "neighbors_count": 16,
+                                "max_bars_back": 1000, "feature_count": 5, "color_compression": 1,
                                 "f1": "RSI", "f1_a": 14, "f1_b": 1, "f2": "WT", "f2_a": 10, "f2_b": 11,
                                 "f3": "CCI", "f3_a": 20, "f3_b": 1, "f4": "ADX", "f4_a": 20, "f4_b": 2,
                                 "f5": "RSI", "f5_a": 9, "f5_b": 1,
@@ -106,14 +109,22 @@ STRATEGIES = {
                                 "use_kernel_filter": True, "show_kernel_estimate": True, "kernel_smoothing": False,
                                 "kernel_lookback": 8, "kernel_relative_weight": 8.0, "kernel_regression_level": 25,
                                 "kernel_lag": 2, "use_dynamic_exits": False, "exit_on_flip": True,
-                                "use_volume_filter": True, "volume_ma_period": 20, "min_rvol": 1.2,
-                                "use_rvol_feature": False, "rvol_feature_period": 20,
+                                "use_volume_filter": False, "volume_ma_period": 20, "min_rvol": 1.2,
+                                "use_rvol_feature": True, "rvol_feature_period": 20,
                                 "swing_bars": 4, "min_risk_pct": 0.05, "max_risk_pct": 0.6, "target_r": 3.0,
                                 "max_trades_per_day": 3}},
 }
+# The paper trade's trailing stop, every strategy, off by default (engine.trail): once the index is trail_trigger_r
+# x the planned risk past the entry, the index stop follows the best closed 5-minute bar at trail_r x the risk
+# (0: break-even). Off because on NIFTY over 175 days (2026-11 test, the same replayed trades, index R after costs)
+# no setting helped every strategy, and every one cut EMA_ORB's +18.5R (to +7.7R..+16.5R). At best: ORB -6.4R ->
+# -4.4R (trail 1R from +1R), EMA_PULLBACK -0.0R -> +2.0R (break-even at +1R).
+for _s in STRATEGIES.values():
+    _s["defaults"].update(trail_trigger_r=0.0, trail_r=1.0)
 STOP_METHODS = ("ema", "atr", "swing")
 INDICES = ("NIFTY", "SENSEX", "BANKNIFTY")
-ZERO_OK = {"min_or_pct", "near_pct", "min_unwind_pct", "min_surge_pct"}   # 0 is valid: it turns the filter off
+ZERO_OK = {"min_or_pct", "near_pct", "min_unwind_pct", "min_surge_pct",   # 0 is valid: it turns the filter off
+           "trail_trigger_r", "trail_r"}
 
 
 def strategy_cfg(cfg, key):

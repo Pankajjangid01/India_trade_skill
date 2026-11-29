@@ -6,6 +6,7 @@ All data is synthetic (controlled test data): fake picks, fake candles, no netwo
 
 import os
 import shutil
+import subprocess
 import sqlite3
 import tempfile
 import unittest
@@ -193,7 +194,7 @@ class SkillRunnerTest(unittest.TestCase):
 
     def test_every_skill_folder_is_reachable(self):
         for skill in ("in-timemachine", "in-risk", "in-exit", "in-entry", "in-scanner", "in-news", "in-alerts",
-                      "in-ticket", "in-flows", "in-analyst"):
+                      "in-ticket", "in-flows", "in-analyst", "in-setup"):
             self.assertIn(skill, skills.COMMANDS)
 
     def test_analyst_add_then_show_runs_the_real_script(self):
@@ -268,3 +269,73 @@ class FreshTickTest(PipelineBase):
         self.assertEqual(s["status"], "REJECTED")
         self.assertIn("stale_data", s["reason"])
         self.assertTrue(s["meta"]["feed_wait"].startswith("still stale"))
+
+
+class StartupTest(unittest.TestCase):
+    """Ready before 09:15: the engine runs in-setup probe until option quotes and the stream are confirmed (2026-11-27:
+    nine signals rejected until a probe by hand at 11:44); the feed is not started while the stream is unconfirmed,
+    and when it exits, feed.py's own last line is the reason shown on the dashboard."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        shutil.copy(os.path.join(ROOT, "trader", "config.json"), os.path.join(self.dir, "config.json"))
+        self.eng = Engine(trader=self.dir)
+        self.caps = smart.trader_paths(self.dir)["caps"]
+
+    def tearDown(self):
+        self.eng.store.db.close()
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def test_the_engine_probes_until_quotes_and_the_stream_are_confirmed(self):
+        cfg = {"skills": {"news_daily": False, "alerts": False}}
+        self.assertEqual(self.eng.unconfirmed(), ["quote_options", "stream"])
+        with mock.patch.object(self.eng.background, "start", return_value=True) as start:
+            self.eng.scheduled_skills(at("09:01"), cfg)
+            self.assertEqual(start.call_args[0][:2], ("in-setup", "probe"))
+            self.eng.scheduled_skills(at("09:01", 5), cfg)                # not again before PROBE_RETRY_SEC
+            self.assertEqual(start.call_count, 1)
+            smart.write_json(self.caps, {"confirmed": {"quote_options": ["k"], "stream": ["k"]}})
+            self.eng.next_probe = 0
+            self.eng.scheduled_skills(at("09:06"), cfg)
+            self.assertEqual(start.call_count, 1)                         # confirmed: no more probes
+        self.assertEqual(self.eng.unconfirmed(), [])
+        self.assertEqual(skills.argv_for("in-setup", "probe", {})[0], ["probe"])
+
+    def test_the_feed_waits_for_a_confirmed_stream_and_reports_why_it_exited(self):
+        f = self.eng.feed
+        with mock.patch.object(subprocess, "Popen") as popen:
+            f.ensure()
+            self.assertFalse(popen.called)                                # no start-and-exit loop
+            self.assertIn("stream is not confirmed", f.status()["note"])
+            smart.write_json(self.caps, {"confirmed": {"stream": ["k"]}})
+            f.ensure()
+            self.assertTrue(popen.called)
+        with open(f.log_path, "a", encoding="utf-8") as fh:
+            fh.write("feed: cannot reach smartapisocket.angelone.in: [Errno 11001] getaddrinfo failed\n")
+        f.proc, f.next_try = mock.Mock(returncode=1, poll=lambda: 1), 0  # it exited
+        with mock.patch.object(subprocess, "Popen"):
+            f.ensure()
+        self.assertEqual(f.restarts, 1)
+        self.assertIn("exited (code 1): feed: cannot reach smartapisocket", f.status()["note"])
+
+    def test_a_rest_quote_has_its_real_age_and_is_no_price_once_the_calls_keep_failing(self):
+        class Reply:
+            def __init__(self, ok):
+                self.ok, self.data = ok, {"fetched": [{"symbolToken": "999", "ltp": 150.0}]} if ok else None
+
+            def why(self):
+                return "HTTP 500"
+        e, clock = self.eng, [1000000.0]
+        e.client = mock.Mock()
+        e.client.call.side_effect = [Reply(True), Reply(False), Reply(False)]
+        with mock.patch("app.engine.time.time", lambda: clock[0]), \
+                mock.patch.object(smart, "read_latest", lambda *a: {}):
+            def at_sec(s):
+                clock[0] = 1000000.0 + s
+                return e.prices({"NFO": ["999"]}, at("10:00"))
+            self.assertEqual(at_sec(0), {"999": (150.0, "quote", 0.0)})
+            self.assertEqual(at_sec(3), {"999": (150.0, "quote", 3.0)})    # between calls: the real age, not 0
+            self.assertEqual(at_sec(6), {})                                # the call failed
+            self.assertEqual(at_sec(8), {"999": (150.0, "quote", 8.0)})
+            at_sec(36)                                                     # failed again
+            self.assertEqual(at_sec(40), {})                               # 40 s old: no price, not a fresh one

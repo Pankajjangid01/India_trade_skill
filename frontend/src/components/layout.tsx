@@ -35,7 +35,7 @@ export const Navbar = () => {
               ok={!!a?.logged_in && !!a?.feed.connected}
               warn={!!a?.logged_in && !a?.feed.connected}
               label={a?.logged_in ? (a.feed.connected ? "Angel One live" : "Angel One: feed down") : "Angel One offline"}
-              title={a?.last_error || a?.feed.last_error || ""}
+              title={a?.last_error || a?.feed.note || a?.feed.last_error || ""}
             />
           </>
         )}

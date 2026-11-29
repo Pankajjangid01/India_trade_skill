@@ -34,7 +34,7 @@ analyst = _load("sp_analyst", "in-analyst", "facts.py")
 # every skill's command-line script, for the skill runner (app/skills.py runs one-shot commands in a subprocess)
 SCRIPTS = {"in-timemachine": "timemachine.py", "in-risk": "check.py", "in-exit": "exit.py", "in-entry": "entry.py",
            "in-scanner": "scan.py", "in-news": "news.py", "in-alerts": "alerts.py", "in-ticket": "ticket.py",
-           "in-flows": "flows.py", "in-analyst": "facts.py", "in-chain": "chain.py", "in-budget": "size.py"}
+           "in-flows": "flows.py", "in-analyst": "facts.py", "in-chain": "chain.py", "in-budget": "size.py",
+           "in-setup": "firstrun.py"}
 SCRIPTS = {k: os.path.join(SKILL_PACK_ROOT, k, v) for k, v in SCRIPTS.items()}
 FEED_SCRIPT = os.path.join(SKILL_PACK_ROOT, "in-common", "feed.py")
-PROBE_SCRIPT = os.path.join(SKILL_PACK_ROOT, "in-setup", "firstrun.py")

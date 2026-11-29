@@ -12,6 +12,7 @@ import os
 import random
 import shutil
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -357,6 +358,112 @@ class EngineTest(unittest.TestCase):
         finally:
             e.store.db.close()
 
+    def test_a_late_futures_bar_is_waited_for_not_turned_into_a_stale_signal(self):
+        """The 09:40 index bar is in at 09:45:04, its futures bar (the volume) only at 09:45:24. Before the fix the
+        scan marked 09:40 done, the entry was confirmed at the 09:50 scan and rejected as stale."""
+        day = a_day()
+        index = [{k: r[k] for k in ("start_ist", "open", "high", "low", "close")} for r in day]
+        fut_until = ["09:35"]
+
+        def day_bars(trader, seg, token, minutes, now, client=None):
+            hm = smart.now_ist().strftime("%H:%M")
+            closed = [b for b in index if S.add_min(b["start_ist"], 5) <= hm]
+            if token == "777":
+                return {"bars": [dict(b, volume=10000.0) for b in closed if b["start_ist"] <= fut_until[0]],
+                        "source": "candles", "partial": None}
+            return {"bars": closed, "source": "candles", "partial": None}
+
+        def run(bars, s, ann=None):                   # the 09:40 long is confirmed only with its futures volume
+            recs = [dict(day[i], volume=b.get("volume")) for i, b in enumerate(bars) if i < len(day)]
+            for r in recs:
+                if r["start_ist"] == "09:40":
+                    r.update(confirmed_long=r["volume"] is not None)
+            return recs
+
+        e = self.engine()
+        try:
+            def scan(h, m, s):
+                return self.scan_at(e, (h, m, s), day_bars, run)
+            self.assertFalse(scan(9, 45, 4))                       # waits: no signal, 09:40 not marked done
+            self.assertEqual(e.store.signals(DAY), [])
+            self.assertNotEqual(e.last_eval.get("NIFTY"), "09:40")
+            fut_until[0] = "09:40"
+            self.assertTrue(scan(9, 45, 24))                       # the volume is in: traded 24 s after the close
+            self.assertEqual([(x["id"], x["status"]) for x in e.store.signals(DAY)],
+                             [("2026-11-26:LORENTZIAN:NIFTY:09:40:bullish", "EXECUTABLE")])
+            self.assertEqual(e.last_eval["NIFTY"], "09:40")
+            fut_until[0] = "09:35"                                 # a futures bar still missing past BAR_LATE_SEC:
+            e.last_eval.pop("NIFTY")                               # still waited for, never decided without its volume
+            e.next_eval.pop("NIFTY", None)
+            scan(9, 47, 10)
+            self.assertNotEqual(e.last_eval.get("NIFTY"), "09:40")
+            e.facts["NIFTY"]["fut"] = None                         # no futures contract: no volume to wait for
+            scan(9, 47, 20)
+            self.assertEqual(e.last_eval["NIFTY"], "09:40")
+        finally:
+            e.store.db.close()
+
+    def scan_at(self, e, hms, day_bars, run):
+        now = datetime.datetime(2026, 11, 26, *hms, tzinfo=smart.IST)
+        with mock.patch.object(smart, "now_ist", lambda pinned=None: now), \
+                mock.patch.object(smart, "day_bars", day_bars), \
+                mock.patch.object(e, "lc_history", lambda *a, **k: []), \
+                mock.patch.object(E.lorentzian, "run", run), mock.patch.object(e, "execute") as ex, \
+                mock.patch.object(e, "update_market"), mock.patch.object(e, "monitor"), \
+                mock.patch.object(E.time, "time", lambda: now.timestamp()), \
+                mock.patch.object(e, "timemachine_verdict", lambda *a: {"ok": True, "reason": "x", "data": None}):
+            e.scan(now, self.cfg)
+        return ex.called
+
+    def test_a_late_index_bar_is_waited_for_past_bar_late_sec(self):
+        """2026-11-27 09:40 BANKNIFTY: the index bar came in more than 120 s after its close; the scan marked the bar
+        done without it, so its signal was first seen at the next bar's scan (09:45:04) and rejected as stale."""
+        day = a_day()
+        index = [{k: r[k] for k in ("start_ist", "open", "high", "low", "close")} for r in day]
+        until = ["09:35"]
+
+        def day_bars(trader, seg, token, minutes, now, client=None):
+            bars = [b for b in index if b["start_ist"] <= until[0]]
+            return {"bars": [dict(b, volume=10000.0) for b in bars] if token == "777" else bars,
+                    "source": "candles", "partial": None}
+
+        def run(bars, s, ann=None):
+            return [dict(day[i], volume=b.get("volume")) for i, b in enumerate(bars) if i < len(day)]
+
+        e = self.engine()
+        try:
+            self.assertFalse(self.scan_at(e, (9, 45, 4), day_bars, run))
+            self.assertFalse(self.scan_at(e, (9, 47, 10), day_bars, run))     # 130 s late: still not marked done
+            self.assertNotEqual(e.last_eval.get("NIFTY"), "09:40")
+            self.assertIn("waiting for the 09:40 bar", e.market["NIFTY"]["bars_note"])
+            until[0] = "09:40"
+            self.assertTrue(self.scan_at(e, (9, 47, 20), day_bars, run))      # in 140 s after the close: traded
+            self.assertEqual([(x["id"], x["status"]) for x in e.store.signals(DAY)],
+                             [("2026-11-26:LORENTZIAN:NIFTY:09:40:bullish", "EXECUTABLE")])
+            self.assertEqual(e.last_eval["NIFTY"], "09:40")
+        finally:
+            e.store.db.close()
+
+    def test_a_signal_left_half_opened_by_a_stopped_backend_is_rejected_at_start(self):
+        e = self.engine()
+        try:
+            sig = {"id": "%s:ORB:NIFTY:10:00:bullish" % DAY, "date": DAY, "strategy": "ORB", "symbol": "NIFTY",
+                   "direction": "bullish", "bar_start_ist": "09:55", "bar_close_ist": "10:00", "entry_underlying": 1.0,
+                   "stop_underlying": 0.5, "target_underlying": 2.0, "risk_points": 0.5, "note": None}
+            e.store.add_signal(sig, "EXECUTABLE", E.OPENING, "%sT10:00:05+05:30" % DAY)
+            e.store.add_signal(dict(sig, id=sig["id"] + "x"), "EXECUTABLE", "auto-execute is off: not traded",
+                               "%sT10:00:05+05:30" % DAY)
+            with mock.patch.object(threading.Thread, "start"):
+                e.start()
+            got = {x["id"]: (x["status"], x["reason"]) for x in e.store.signals(DAY)}
+            self.assertEqual(got[sig["id"]][0], "REJECTED")
+            self.assertIn("backend stopped", got[sig["id"]][1])
+            self.assertEqual(got[sig["id"] + "x"][0], "EXECUTABLE")         # a manual-mode signal is left alone
+        finally:
+            if e.instance.fh:
+                e.instance.fh.close()                               # closing the file releases the OS lock
+            e.store.db.close()
+
     def test_a_failure_skips_only_this_strategy(self):
         e = self.engine()
         try:
@@ -377,13 +484,22 @@ class SettingsTest(unittest.TestCase):
                          {"regime_threshold": -0.1, "f1": "WT", "source": "hlc3", "adx_threshold": 0,
                           "use_volume_filter": False})
         for bad in ({"regime_threshold": -11}, {"f2": "MACD"}, {"feature_count": 6}, {"source": "vwap"},
-                    {"neighbors_count": 0}, {"min_rvol": -1}):
+                    {"neighbors_count": 0}, {"min_rvol": -1}, {"use_volume_filter": "maybe"}, {"trail_trigger_r": -1}):
             with self.assertRaises(HTTPException, msg=str(bad)):
                 clean_strategy("LORENTZIAN", bad)
+        # a switch sent as text: "false" is off (bool("false") would have turned it on)
+        self.assertEqual(clean_strategy("LORENTZIAN", {"use_volume_filter": "false", "enabled": "true"}),
+                         {"use_volume_filter": False, "enabled": True})
+        self.assertEqual(clean_strategy("ORB", {"trail_trigger_r": 0, "trail_r": 0}),          # off; break-even
+                         {"trail_trigger_r": 0.0, "trail_r": 0.0})
         d = S.strategy_cfg({}, "LORENTZIAN")
         self.assertEqual((d["enabled"], d["neighbors_count"], d["max_bars_back"], d["feature_count"], d["source"],
                           d["regime_threshold"], d["use_volume_filter"], d["min_rvol"], d["use_rvol_feature"]),
-                         (False, 8, 2000, 5, "hlc3", -0.1, True, 1.2, False))
+                         (False, 16, 1000, 5, "hlc3", -0.1, False, 1.2, True))
+        # saved settings always win over the defaults: a user's own choice is never replaced by a new default
+        mine = {"neighbors_count": 8, "max_bars_back": 2000, "use_volume_filter": True, "use_rvol_feature": False}
+        d = S.strategy_cfg({"strategies": {"LORENTZIAN": mine}}, "LORENTZIAN")
+        self.assertEqual({k: d[k] for k in mine}, mine)
         self.assertEqual(L.feature_names(d), ["RSI(14,1)", "WT(10,11)", "CCI(20,1)", "ADX(20,2)", "RSI(9,1)"])
 
 

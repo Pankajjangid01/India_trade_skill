@@ -38,10 +38,18 @@ log = logging.getLogger("engine")
 CYCLE_SEC = 1             # position checks are local SQLite reads: cheap, and expiry-day premiums move fast
 LIVE_TICK_SEC = 15          # an older feed tick is not used for exits: REST quote instead
 QUOTE_EVERY_SEC = 5
+QUOTE_STALE_SEC = 30        # a REST quote older than this is no price: the calls since have failed
 BAR_RETRY_SEC = 10
-BAR_WAIT_SEC = 120          # evaluate anyway when the newest bar is this late
+BAR_LATE_SEC = 120          # a bar still missing this long after its close is logged (it is still waited for)
+OPENING = "opening the paper trade"
 LOGIN_RETRY_SEC = 60
 ALERTS_EVERY_SEC = 60
+# paper.demo_mode: higher limits for paper trading, so the strategies trade more (never below the user's own; the
+# saved settings are not changed). Per-trade risk, i.e. the lot sizing, is not touched.
+DEMO_ACCOUNT = {"max_trades_per_day": 30, "max_daily_loss_pct": 10.0, "max_consecutive_losses": 10}
+DEMO_STRATEGY_TRADES = 6
+PROBE_RETRY_SEC = 300      # in-setup probe again while quotes or the stream are unconfirmed (pre-open may not tick)
+NEEDS = ("quote_options", "stream")   # probe-confirmed features the engine needs: the option pick, the live feed
 OPTIONS_NOTE = ("No historical option prices: Angel One's getCandleData serves contracts that still trade, not "
                 "expired weeklies, and in-chain's own snapshots (trader/history/chain/) cover too few days. Results "
                 "here are index moves in R with option costs estimated in R; they are not option P&L.")
@@ -63,6 +71,20 @@ def last_closed_bar(now):
     m = (now.hour * 60 + now.minute) - 555
     idx = min(m // 5 - 1, 74)          # 74 = the 15:25 bar, the last of the day
     return None if idx < 0 else "%02d:%02d" % divmod(555 + 5 * idx, 60)
+
+
+def demo_cfg(cfg):
+    """cfg with demo mode's limits while paper.demo_mode is on: what paper.gate and in-risk read for a new trade."""
+    if not (cfg.get("paper") or {}).get("demo_mode"):
+        return cfg
+    acct = dict(cfg.get("account") or {})
+    for k, v in DEMO_ACCOUNT.items():
+        acct[k] = max(type(v)(acct.get(k) or 0), v)
+    sts = {}
+    for k in strat.STRATEGIES:
+        s = strat.strategy_cfg(cfg, k)
+        sts[k] = dict(s, max_trades_per_day=max(int(s["max_trades_per_day"]), DEMO_STRATEGY_TRADES))
+    return dict(cfg, account=acct, strategies=sts)
 
 
 def phase(now, cal):
@@ -111,7 +133,8 @@ class FeedSupervisor:
         self.status_path = os.path.join(trader, "state", "feed_status.json")
         self.log_path = os.path.join(trader, "state", "feed.log")
         self.pid_path = os.path.join(trader, "state", "feed.pid")
-        self.restarts = 0
+        self.caps_path = os.path.join(trader, "state", "capabilities.json")
+        self.restarts, self.note = 0, None              # note: why there is no live feed (shown while it is down)
 
     def status(self):
         try:
@@ -121,19 +144,35 @@ class FeedSupervisor:
             st = getattr(self, "last", {})
         alive = bool(st.get("running")) and time.time() * 1000 - (st.get("updated_ms") or 0) < 15000
         return dict(st, alive=alive, managed=self.proc is not None and self.proc.poll() is None,
-                    restarts=self.restarts)
+                    restarts=self.restarts, note=None if alive else self.note)
+
+    def tail(self):
+        """The last line feed.py wrote: why it exited."""
+        try:
+            with open(self.log_path, "rb") as fh:
+                fh.seek(0, 2)
+                fh.seek(max(0, fh.tell() - 2000))
+                lines = [x.strip() for x in fh.read().decode("utf-8", "replace").splitlines() if x.strip()]
+        except OSError:
+            return "no feed.log"
+        return lines[-1][:300] if lines else "no output"
 
     def ensure(self):
         if self.status()["alive"]:
-            self.backoff = 5.0
+            self.backoff, self.note = 5.0, None
             return
         if self.proc is not None and self.proc.poll() is None:
             return                                          # starting up
         if time.time() < self.next_try:
             return
+        # feed.py refuses an unconfirmed stream: no start-and-exit loop meanwhile (the engine runs the probe)
+        if not ((smart.read_json(self.caps_path, {}) or {}).get("confirmed") or {}).get("stream"):
+            self.note = "not started: the live stream is not confirmed on this account yet (in-setup probe)"
+            return
         if self.proc is not None:
             self.restarts += 1
-            log.warning("feed exited (code %s); restarting, see %s", self.proc.returncode, self.log_path)
+            self.note = "exited (code %s): %s" % (self.proc.returncode, self.tail())
+            log.warning("feed %s; restarting, see %s", self.note, self.log_path)
         logf = open(self.log_path, "a", encoding="utf-8")
         logf.write("\n--- feed start %s ---\n" % smart.now_ist().isoformat())
         logf.flush()
@@ -168,7 +207,7 @@ class FeedSupervisor:
                     log.info("stopped the feed left by an earlier backend (pid %s)", mine)
                 except OSError as ex:
                     log.warning("could not stop feed pid %s: %s", mine, ex)
-        self.proc = None
+        self.proc, self.note = None, None
 
 
 class Engine:
@@ -188,7 +227,9 @@ class Engine:
         self.tm_window, self.tm_cache, self.master_rows, self.bars = None, {}, None, {}
         self.oi = {}                                    # OI_PCR: {symbol: {bar: oi_record}} for today
         self.lc, self.lc_job = {}, None                 # LORENTZIAN: {symbol: today's model and view}, the backtest
-        self.background, self.news_day, self.next_alerts = skills.Background(), None, 0.0         # in-timemachine: the rolling window store, verdicts by day
+        self.waited = set()                             # (day, symbol, what, bar) logged as late (once)
+        self.next_probe, self.signal_base, self.paths_day = 0.0, {}, None   # signal_base: {trade: (entry, stop, spread)}
+        self.background, self.news_day, self.next_alerts = skills.Background(), None, 0.0        # in-timemachine: the rolling window store, verdicts by day
         self.status = {"phase": None, "phase_reason": None, "last_cycle_ist": None, "last_error": None,
                        "errors": 0, "started_at": None, "cycles": 0}
         self.angel = {"logged_in": False, "session_date": None, "last_ok_ist": None, "last_error": None}
@@ -205,6 +246,10 @@ class Engine:
             raise EngineError("another engine instance already runs on %s (one per trader folder)" % self.trader)
         if self.thread is not None and self.thread.is_alive():
             raise EngineError("the previous engine thread is still stopping; try again in a few seconds")
+        # a backend stopped mid-entry (closed, crashed, PC off) left its signal "opening": no trade was opened
+        n = self.store.fail_unfinished(OPENING, "not traded: the backend stopped while this paper trade was being opened")
+        if n:
+            log.warning("%d signal(s) left half-opened by the last run marked REJECTED", n)
         self.stop_event.clear()
         self.thread = threading.Thread(target=self._run, name="engine", daemon=True)
         self.thread.start()
@@ -277,12 +322,42 @@ class Engine:
         self.scheduled_skills(now, cfg)
         if ph == "open":
             self.scan(now, cfg)
+        if ph == "post_close" and self.paths_day != self.day:
+            self.save_premium_paths()
+
+    def save_premium_paths(self):
+        """Each of today's paper trades' option premium, minute by minute from its entry to 15:30 (the feed's 1-minute
+        bars, which it keeps 10 days), into state/premium_paths/<day>.json: the data to compare premium-based stops
+        and targets with the index levels on real trades (Angel One has no history for expired options)."""
+        self.paths_day = self.day
+        end = int(smart.parse_ist("%s 15:30" % self.day).timestamp() * 1000)
+        out = {}
+        for t in self.store.trades(self.day):
+            since = int(datetime.datetime.fromisoformat(t["entry_time"]).timestamp() * 1000) // 60000 * 60000
+            bars = [b[:5] for b in smart.read_bars(self.p["db"], t["token"], 1, since, end)]
+            out[t["id"]] = dict({k: t.get(k) for k in (
+                "signal_id", "strategy", "symbol", "direction", "tradingsymbol", "token", "entry_time", "entry_price",
+                "stop_premium", "target_premium", "exit_time", "exit_price", "exit_reason", "net_pnl")},
+                bars_1m=bars, bars_note="[start_ms, open, high, low, close] of the option, the feed's 1-minute bars")
+        if out:
+            path = os.path.join(self.p["state"], "premium_paths", "%s.json" % self.day)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            smart.write_json(path, out)
+            log.info("premium paths of %d trade(s) saved to %s", len(out), path)
 
     def scheduled_skills(self, now, cfg):
         """in-news once a trading day from the pre-open (news.json: events, ban list, flags), in-alerts every
         ALERTS_EVERY_SEC while trades filled by hand with in-ticket are open. Each in its own thread."""
         auto = cfg.get("skills") or {}
         day = now.date().isoformat()
+        # 09:00 to 15:45 (this runs only then): until the probe has confirmed option quotes and the live stream on
+        # this account, the option pick refuses every signal and the feed does not start (bars and prices from REST)
+        if time.time() >= self.next_probe:
+            missing = self.unconfirmed()
+            self.next_probe = time.time() + (PROBE_RETRY_SEC if missing else 60)
+            if missing and self.background.start("in-setup", "probe", None, self.trader):
+                log.warning("in-setup probe started by the engine: %s not confirmed on this account yet",
+                            ", ".join(missing))
         if auto.get("news_daily", True) and self.news_day != day:
             if self.background.start("in-news", "run", None, self.trader):
                 self.news_day = day
@@ -292,6 +367,17 @@ class Engine:
             if any(t.get("date") == day and t.get("fill_price") is not None and t.get("exit_price") is None
                    for t in journal):
                 self.background.start("in-alerts", "check", None, self.trader)
+
+    def probe_status(self):
+        last = skills.last("in-setup", "probe", self.trader) or {}
+        return {"probe_running": ("in-setup", "probe") in self.background.busy,
+                "last_probe": {"ok": last.get("ok"), "reason": last.get("reason"),
+                               "started_ist": (last.get("data") or {}).get("started_ist")} if last else None}
+
+    def unconfirmed(self):
+        """The NEEDS this account's probe has not confirmed yet (state/capabilities.json)."""
+        got = (smart.read_json(self.p["caps"], {}) or {}).get("confirmed") or {}
+        return [f for f in NEEDS if not got.get(f)]
 
     def symbols(self, cfg):
         syms = [s.upper() for s in ((cfg.get("paper") or {}).get("symbols") or DEFAULT_SYMBOLS)]
@@ -357,6 +443,10 @@ class Engine:
         items = [{"segment": self.facts[s]["segment"], "token": self.facts[s]["token"], "mode": "quote"}
                  for s in self.symbols(cfg) if s in self.facts]
         items += [{"segment": t["segment"], "token": t["token"], "mode": "quote"} for t in self.store.open_trades()]
+        # today's closed trades' options too, until the feed stops: their premium after the exit (save_premium_paths)
+        items += [{"segment": t["segment"], "token": t["token"], "mode": "quote"}
+                  for t in self.store.trades(self.day, "CLOSED") if t.get("token")]
+        items = list({(i["segment"], i["token"]): i for i in items}.values())
         lc = strat.strategy_cfg(cfg, "LORENTZIAN")
         if lc["enabled"]:                                 # the futures' volume, bar by bar, for LORENTZIAN
             items += [{"segment": f["fut"]["segment"], "token": f["fut"]["token"], "mode": "quote"}
@@ -382,7 +472,10 @@ class Engine:
                 elif time.time() >= self.next_quote.get(t, 0):
                     need.setdefault(seg, []).append(t)
                 elif t in self.quote_cache:
-                    out[t] = self.quote_cache[t]
+                    # between REST calls, the last quote with its real age; none once the calls have kept failing
+                    ltp, at = self.quote_cache[t]
+                    if time.time() - at <= QUOTE_STALE_SEC:
+                        out[t] = (ltp, "quote", round(time.time() - at, 1))
         if need and self.client is not None:
             for t in (t for ts in need.values() for t in ts):
                 self.next_quote[t] = time.time() + QUOTE_EVERY_SEC
@@ -393,7 +486,8 @@ class Engine:
                 for f in (r.data or {}).get("fetched") or []:
                     ltp = paper.valid_price(f.get("ltp"))
                     if ltp is not None:
-                        out[str(f.get("symbolToken"))] = cache[str(f.get("symbolToken"))] = (ltp, "quote", 0.0)
+                        cache[str(f.get("symbolToken"))] = (ltp, time.time())
+                        out[str(f.get("symbolToken"))] = (ltp, "quote", 0.0)
             else:
                 self.angel["last_error"] = "quote: %s" % r.why().strip()[:200]
                 log.warning("quote fallback failed: %s", r.why().strip())
@@ -432,7 +526,10 @@ class Engine:
             opt = px.get(t["token"], (None,))[0]
             und = (self.market.get(t["symbol"]) or {}).get("ltp")
             self.store.mark(t["id"], opt, now.isoformat() if opt else None, und)
+            trailed = self.trail(t, strat.strategy_cfg(cfg, t["strategy"]))
             reason = paper.exit_reason(t, opt, und, hm)
+            if reason == "SL_UNDERLYING" and trailed:
+                reason = "TRAIL_STOP"
             if not reason and paper.no_progress(t, self.bars.get(t["symbol"]), now):
                 reason = "NO_PROGRESS"
             if not reason and hm >= "15:30":
@@ -445,7 +542,43 @@ class Engine:
                 continue
             self.close(t, price, reason, now)
 
+    def trail(self, t, s):
+        """The trailing stop (strategies.py: trail_trigger_r > 0 turns it on). Once the best closed 5-minute index bar
+        since entry is trail_trigger_r x the planned risk past the fill (the open of the bar after the signal bar),
+        the index stop follows that best at trail_r x the risk (0: the fill, break-even), only ever tightening.
+        As research tested it: computed from closed bars only, so the new stop applies from the next bar.
+        Returns True when this trade's stop has moved from the signal's (now or earlier)."""
+        entry, stop0, _ = self.base(t)
+        trig = float(s.get("trail_trigger_r") or 0)
+        if trig > 0 and entry and stop0 and entry != stop0:
+            bull, planned = t["direction"] == "bullish", abs(entry - stop0)
+            start = ":".join(t["signal_id"].split(":")[3:5])         # date:STRATEGY:SYMBOL:HH:MM:direction
+            after = [b for b in (self.bars.get(t["symbol"]) or []) if b["start_ist"] > start]
+            if after:
+                fill = after[0]["open"]
+                best = max(b["high"] for b in after) if bull else min(b["low"] for b in after)
+                if ((best - fill) if bull else (fill - best)) / planned >= trig:
+                    d = float(s.get("trail_r") or 0) * planned
+                    new = round(fill if d <= 0 else (best - d if bull else best + d), 2)
+                    if (new > t["stop_underlying"]) if bull else (new < t["stop_underlying"]):
+                        log.info("TRAIL %s %s: index stop %.2f -> %.2f (best %.2f since entry)", t["id"],
+                                 t["tradingsymbol"], t["stop_underlying"], new, best)
+                        self.store.set_stop(t["id"], new)
+                        t["stop_underlying"] = new
+        return stop0 is not None and abs(t["stop_underlying"] - stop0) > 1e-9
+
+    def base(self, t):
+        """(entry, stop, spread_pct) of the trade's signal: the original index stop and the pick's spread. Cached."""
+        b = self.signal_base.get(t["id"])
+        if b is None:
+            row = self.store.signal(t["signal_id"]) or {}
+            b = self.signal_base[t["id"]] = (row.get("entry_underlying"), row.get("stop_underlying"),
+                                             ((row.get("meta") or {}).get("pick") or {}).get("spread_pct"))
+        return b
+
     def close(self, t, price, reason, now):
+        # a real sell gets the bid: the LTP less half the spread the pick measured (the feed carries no bid)
+        price = paper.estimated_bid(price, self.base(t)[2], (t.get("instrument") or {}).get("tick_size"))
         ch = smart.read_json(self.p["charges"], {}) or {}
         gross, charges, net = paper.pnl(t["entry_price"], price, t["order_qtys"], t["segment"], ch)
         if self.store.close_trade(t["id"], price, now.isoformat(), reason, round(gross, 2), round(charges, 2),
@@ -490,8 +623,13 @@ class Engine:
             m = self.market.setdefault(s, {"symbol": s})
             m.update(bars_source=d["source"], bars=len(bars), last_bar_ist=bars[-1]["start_ist"] if bars else None,
                      bars_note=d.get("partial"))
-            late = (now - smart.parse_ist("%s %s" % (self.day, expected))).total_seconds() - 300
-            if (not bars or bars[-1]["start_ist"] < expected) and late < BAR_WAIT_SEC:
+            # a bar is decided only with its data: until the index bar is in, retry. Evaluating without it and marking
+            # it done made its signal appear only at the next bar's scan, rejected as stale (2026-11-27 09:40
+            # BANKNIFTY). Re-evaluating is safe: a signal already recorded is skipped. paper.gate's freshness rule
+            # decides whether a bar that came in late is still traded.
+            if not bars or bars[-1]["start_ist"] < expected:
+                if self.late(s, "index bar", expected, now):
+                    m["bars_note"] = "waiting for the %s bar: not in from %s yet" % (expected, d["source"] or "any source")
                 self.next_eval[s] = time.time() + BAR_RETRY_SEC
                 continue
             prev = self.previous_day_bars(s, now)
@@ -499,13 +637,16 @@ class Engine:
             m["hybrid"] = self.hybrid_state(s, prev, bars, cfg)
             m["oi_pcr"] = self.oi_state(s, bars, oi, cfg, range_end)
             lc = self.lc_records(s, bars, now, cfg)
+            # LORENTZIAN's volume is the futures bar: waited for as the index bar is (the backtest always has it),
+            # else its entry is decided without it, or confirmed only at the next bar's scan and rejected as stale
+            lc_wait = self.lc_volume_missing(s, lc, expected, now, cfg)
             m["lorentzian"] = self.lc_summary(s, lc, cfg)
-            for sig in strat.evaluate(cfg, s, self.day, prev, bars, range_end, oi=oi, lc=lc):
+            for sig in strat.evaluate(cfg, s, self.day, prev, bars, range_end, oi=oi, lc=None if lc_wait else lc):
                 if not self.store.has_signal(sig["id"]):
                     self.process(sig, cfg)
-            if lc:
+            if lc and not lc_wait:
                 self.lc_exits(s, lc, smart.now_ist(), cfg)
-            if prev is None:                                # EMA_PULLBACK waits for the previous day's bars
+            if prev is None or lc_wait:                     # EMA_PULLBACK waits for the previous day's bars
                 self.next_eval[s] = time.time() + BAR_RETRY_SEC
             else:
                 self.last_eval[s] = expected
@@ -640,6 +781,29 @@ class Engine:
         st["error"] = None
         st["view"] = self.lc_view_doc(sym, s, st, recs, now)
         return recs
+
+    def late(self, sym, what, bar, now):
+        """True once `what` of this bar is still missing BAR_LATE_SEC after the bar closed (logged once per bar)."""
+        late = (now - smart.parse_ist("%s %s" % (self.day, bar))).total_seconds() - 300
+        if late < BAR_LATE_SEC:
+            return False
+        if (self.day, sym, what, bar) not in self.waited:
+            self.waited.add((self.day, sym, what, bar))
+            log.warning("%s: the %s %s is still not in %d s after the bar closed: waiting for it", sym, bar, what, late)
+        return True
+
+    def lc_volume_missing(self, sym, recs, bar, now, cfg):
+        """True while the newest closed bar has no futures volume yet and LORENTZIAN reads volume (the volume
+        filter or the RVOL feature): its entry and exit on that bar are not decided until the volume is in.
+        An index without a futures contract never gets volume: nothing to wait for."""
+        s = strat.strategy_cfg(cfg, "LORENTZIAN")
+        if not recs or not (s["use_volume_filter"] or s.get("use_rvol_feature")) or not self.facts[sym].get("fut"):
+            return False
+        r = recs[-1]
+        if r["date"] != self.day or r["start_ist"] != bar or r["volume"] is not None:
+            return False
+        self.late(sym, "futures bar (LORENTZIAN's volume)", bar, now)
+        return True
 
     def lc_summary(self, sym, recs, cfg):
         s = strat.strategy_cfg(cfg, "LORENTZIAN")
@@ -825,6 +989,7 @@ class Engine:
         return self.prev_bars[s]
 
     def process(self, sig, cfg):
+        cfg = demo_cfg(cfg)                                  # the gate and in-risk both read these limits
         now = smart.now_ist()
         s = strat.strategy_cfg(cfg, sig["strategy"])
         today = now.date().isoformat()
@@ -842,7 +1007,8 @@ class Engine:
                "strategy_trades_today": self.store.count_trades(today, sig["strategy"]),
                "realized_today": sum(t["net_pnl"] or 0 for t in closed), "losses_in_a_row": streak,
                "underlying_ltp": (self.market.get(sig["symbol"]) or {}).get("ltp"),
-               "auto_execute": (cfg.get("paper") or {}).get("auto_execute", True), "s": s}
+               "auto_execute": (cfg.get("paper") or {}).get("auto_execute", True), "s": s,
+               "engine_started_ist": self.status.get("started_at")}
         status, reason = paper.gate(sig, now, cfg, ctx)
         meta = {k: sig[k] for k in ("oi", "lorentzian") if sig.get(k)} or None   # each strategy's own evidence
         if status in ("EXECUTE", "EXECUTABLE") and timemachine.settings(cfg)["enabled"] and \
@@ -855,7 +1021,7 @@ class Engine:
             if not doc["ok"]:
                 status, reason = "REJECTED", "time machine: %s" % doc["reason"]
         if not self.store.add_signal(sig, "EXECUTABLE" if status == "EXECUTE" else status,
-                                     "opening the paper trade" if status == "EXECUTE" else reason, now.isoformat(),
+                                     OPENING if status == "EXECUTE" else reason, now.isoformat(),
                                      meta):
             return
         log.info("SIGNAL %s %s %s %s @ %.2f: %s%s", sig["strategy"], sig["symbol"], sig["direction"],
@@ -1197,12 +1363,14 @@ class Engine:
                 "alive": fs["alive"], "managed": fs["managed"], "connected": bool(fs.get("connected")) and fs["alive"],
                 "reconnects": fs.get("reconnects", 0), "ticks": fs.get("ticks", 0), "subscribed": fs.get("subscribed"),
                 "lag_median_ms": lag.get("median"), "lag_worst_ms": lag.get("worst"), "stale": fs.get("stale", 0),
-                "last_error": fs.get("last_error"), "updated_ist": fs.get("updated_ist"), "restarts": fs["restarts"]}),
+                "last_error": fs.get("last_error"), "updated_ist": fs.get("updated_ist"), "restarts": fs["restarts"],
+                "note": fs.get("note")}),
+            "capabilities": dict(self.probe_status(), missing=self.unconfirmed()),
             "market": [dict(self.market[s], stale=bool(self.market[s].get("stale")) or not self.running)
                        for s in self.symbols(cfg) if s in self.market],
             "config": {"entry_start": sess.get("entry_start", "09:30"), "entry_cutoff": sess.get("entry_end", "14:00"),
                        "flat_by": sess.get("flat_by", "15:10"), "auto_execute": pap.get("auto_execute", True),
-                       "symbols": self.symbols(cfg), "capital_inr": (cfg.get("account") or {}).get("capital_inr")},
+                       "demo_mode": bool(pap.get("demo_mode")), "symbols": self.symbols(cfg), "capital_inr": (cfg.get("account") or {}).get("capital_inr")},
             "strategies": [{"key": k, "name": strat.STRATEGIES[k]["name"], **strat.strategy_cfg(cfg, k)} for k in keys],
             "signals": self.store.signals(today, 200),
             "open_trades": opens,

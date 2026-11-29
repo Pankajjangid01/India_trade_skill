@@ -1,12 +1,35 @@
 # Starts the backend and the UI in the background and opens an ngrok tunnel to the UI (Windows PowerShell).
 #   .\tunnel.ps1          start (or restart) all three; prints the public URL
 #   .\tunnel.ps1 -Stop    stop all three
+#   .\tunnel.ps1 -Install    run this script by itself at sign-in and on weekdays at 08:45 (a Windows scheduled
+#                            task), so the engine logs in, probes and starts the feed before the 09:15 open.
+#                            Only on the ONE PC that runs the engine: one engine per Angel One key.
+#   .\tunnel.ps1 -Uninstall  remove that task
 # The UI proxies /api and /ws to the backend, so the tunnel reaches the backend too: the backend then always
 # runs with APP_TOKEN (generated into backend/.env the first time), and CORS_ORIGINS gets the tunnel URL.
 # Needs once: ngrok config add-authtoken <your token>   (https://dashboard.ngrok.com/get-started/your-authtoken)
 # Logs: trader/state/tunnel-*.log
-param([switch]$Stop)
+param([switch]$Stop, [switch]$Install, [switch]$Uninstall)
 $ErrorActionPreference = "Stop"
+$task = "India_trade_skill"
+if ($Uninstall) {
+    Unregister-ScheduledTask -TaskName $task -Confirm:$false -ErrorAction SilentlyContinue
+    "Removed the scheduled task $task (if it existed)."; return
+}
+if ($Install) {
+    $ps = (Get-Command powershell.exe).Source
+    $action = New-ScheduledTaskAction -Execute $ps -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$PSCommandPath`""
+    $logon = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
+    $logon.Delay = "PT1M"                                   # the network is up a minute after sign-in
+    $morning = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Monday, Tuesday, Wednesday, Thursday, Friday -At "08:45"
+    # StartWhenAvailable: a PC asleep or off at 08:45 runs it as soon as it is back
+    $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+        -ExecutionTimeLimit (New-TimeSpan -Minutes 10)
+    Register-ScheduledTask -TaskName $task -Action $action -Trigger @($logon, $morning) -Settings $settings -Force `
+        -Description "Starts the India_trade_skill backend, UI and ngrok before the market opens (tunnel.ps1)" | Out-Null
+    "Scheduled task $task registered: at sign-in (+1 min) and Monday to Friday 08:45. Remove: .\tunnel.ps1 -Uninstall"
+    return
+}
 $root = $PSScriptRoot
 $backend = Join-Path $root "backend"
 $frontend = Join-Path $root "frontend"
@@ -73,11 +96,12 @@ for ($i = 0; $i -lt 30 -and -not $tunnels; $i++) {
     if ($t -and $t.tunnels) { $tunnels = $t.tunnels } else { Start-Sleep -Seconds 1 }   # API up, tunnel not yet
 }
 $public = ($tunnels | Where-Object { $_.public_url -like "https://*" } | Select-Object -First 1).public_url
-if (-not $public) {
-    Stop-All
-    throw "ngrok did not open a tunnel; its log: $(Get-Content (Join-Path $state 'tunnel-ngrok.log') -Tail 5 -ErrorAction SilentlyContinue)"
+if ($public) {
+    Set-EnvLine "CORS_ORIGINS" "$public,http://localhost:5173"
+} else {
+    # the engine matters more than remote access: start it anyway, with the CORS_ORIGINS of the last run
+    Write-Warning "ngrok did not open a tunnel (log: $(Get-Content (Join-Path $state 'tunnel-ngrok.log') -Tail 3 -ErrorAction SilentlyContinue)); starting the backend and the UI locally only"
 }
-Set-EnvLine "CORS_ORIGINS" "$public,http://localhost:5173"
 
 # 3. the backend (engine included) and the UI
 Start-Hidden (Join-Path $backend "venv\Scripts\python.exe") "-m uvicorn app.main:app --host 127.0.0.1 --port 8000" $backend "backend"
@@ -89,7 +113,7 @@ for ($i = 0; $i -lt 40; $i++) {
 }
 
 ""
-"UI (public):  $public"
+"UI (public):  $(if ($public) { $public } else { 'none: ngrok failed, run .\tunnel.ps1 again' })"
 "UI (local):   http://localhost:5173"
 "Access token: the APP_TOKEN line in backend\.env (the UI asks for it once per browser)"
 "Stop:         .\tunnel.ps1 -Stop"
