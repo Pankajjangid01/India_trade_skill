@@ -168,7 +168,7 @@ class Candles(InTemp):
         return [["%sT%s:00+05:30" % (day, hm), 1.0, 2.0, 0.5, 1.5, 0] for hm in times]
 
     def test_past_days_are_cached_forever_and_today_keeps_closed_bars(self):
-        data = self.bars("2026-11-20", ["09:15", "09:20"]) + self.bars("2026-11-23", ["09:15"]) + \
+        data = self.bars("2026-11-20", ["09:15", "09:20", "15:25"]) + self.bars("2026-11-23", ["09:15", "15:25"]) + \
             self.bars("2026-11-24", ["10:15", "10:20"])
         c, _, _ = client({"getCandleData": [(200, body(data=data))]})
         days, partial = smart.candles(c, "cache", "NSE", "99926000", "FIVE_MINUTE",
@@ -177,13 +177,31 @@ class Candles(InTemp):
         self.assertEqual(len(c.transport.calls), 1)                        # one call for the whole span
         self.assertEqual(c.transport.calls[0][1]["fromdate"], "2026-11-20 00:00")
         self.assertEqual(c.transport.calls[0][1]["todate"], "2026-11-24 10:20")
-        self.assertEqual([len(days[d]) for d in sorted(days)], [2, 0, 0, 1, 1])  # the 10:20 bar is still open
+        self.assertEqual([len(days[d]) for d in sorted(days)], [3, 0, 0, 2, 1])  # the 10:20 bar is still open
         self.assertEqual(days["2026-11-21"], [])                           # a weekend, cached empty
         c2, _, _ = client({"getCandleData": [(200, body(data=self.bars("2026-11-24", ["10:10"])))]})
         days2, _ = smart.candles(c2, "cache", "NSE", "99926000", "FIVE_MINUTE",
                                  datetime.date(2026, 11, 20), datetime.date(2026, 11, 24), NOW)
         self.assertEqual(c2.transport.calls[0][1]["fromdate"], "2026-11-24 00:00")   # only today is fetched
         self.assertEqual(days2["2026-11-20"], days["2026-11-20"])
+
+    def test_a_past_day_cut_short_is_neither_cached_nor_trusted(self):
+        # 2026-11-30: a futures day cached up to 12:45 hid the afternoon's volume from LORENTZIAN for good
+        short = self.bars("2026-11-20", ["09:15", "12:45"])
+        c, _, _ = client({"getCandleData": [(200, body(data=short))]})
+        days, partial = smart.candles(c, "cache", "NFO", "7", "FIVE_MINUTE", datetime.date(2026, 11, 20),
+                                      datetime.date(2026, 11, 20), NOW)
+        self.assertEqual((len(days["2026-11-20"]), partial), (2, None))      # returned as it is (smart.cut_short)...
+        self.assertTrue(smart.cut_short(days["2026-11-20"]))                 # ...for the callers that need whole days
+        path = os.path.join("cache", "candles", "NFO_7", "FIVE_MINUTE", "2026-11.json")
+        self.assertFalse(os.path.exists(path))                               # not cached
+        smart.write_json(path, {"2026-11-20": short})                         # one cached by an older version
+        full = self.bars("2026-11-20", ["09:15", "12:45", "15:25"])
+        c2, _, _ = client({"getCandleData": [(200, body(data=full))]})
+        days, _ = smart.candles(c2, "cache", "NFO", "7", "FIVE_MINUTE", datetime.date(2026, 11, 20),
+                                datetime.date(2026, 11, 20), NOW)
+        self.assertEqual((len(c2.transport.calls), len(days["2026-11-20"])), (1, 3))   # fetched again
+        self.assertEqual(len(smart.read_json(path)["2026-11-20"]), 3)                 # the full day replaces it
 
     def test_spans_respect_the_interval_day_limit(self):
         days = [datetime.date(2026, 1, 1) + datetime.timedelta(days=i) for i in range(70)]

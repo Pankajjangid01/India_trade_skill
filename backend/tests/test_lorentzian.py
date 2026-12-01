@@ -162,6 +162,24 @@ class ModelTest(unittest.TestCase):
         self.assertEqual(len(full[-1]["features"]), 6)
         self.assertEqual(L.feature_names(s)[-1], "RVOL(20)")
 
+    def test_complete_volume_gives_the_same_rvol_as_before(self):
+        vol = [b["volume"] for b in walk(300)]
+        self.assertEqual(repr(L.rvol_series(vol, 20)[1]), repr(L.sma(vol, 20)))         # bit for bit, NaN-safe
+
+    def test_one_missing_futures_volume_does_not_freeze_the_model(self):
+        # 2026-12-01: futures volume missing for 30 Nov blanked RVOL(50) for 50 bars at a time: every neighbor
+        # distance NaN, the prediction stuck at -16 all day, no entry possible
+        s = dict(DEF, max_bars_back=300, use_rvol_feature=True, rvol_feature_period=50, use_volume_filter=True)
+        bars = walk(400)
+        full = L.run(bars, s)
+        bars[330] = dict(bars[330], volume=None)
+        recs = L.run(bars, s)
+        self.assertEqual(recs[:330], full[:330])                                        # the past is untouched
+        self.assertTrue(all(None not in r["features"] for r in recs[330:381]))          # no NaN feature row
+        self.assertGreater(len({r["prediction"] for r in recs[330:381]}), 1)            # not frozen
+        self.assertIsNone(recs[330]["rvol"])          # the filter's RVOL: none for the bar without volume...
+        self.assertIsNotNone(recs[331]["rvol"])       # ...and back on the next bar, not 20 bars later
+
     def test_entry_then_the_fixed_four_bar_exit(self):
         recs = L.run(flat_bars(40), OFF, FixedAnn([0] * 30 + [5] * 10))
         self.assertEqual([i for i, r in enumerate(recs) if r["start_long"]], [30])
@@ -365,7 +383,7 @@ class EngineTest(unittest.TestCase):
         index = [{k: r[k] for k in ("start_ist", "open", "high", "low", "close")} for r in day]
         fut_until = ["09:35"]
 
-        def day_bars(trader, seg, token, minutes, now, client=None):
+        def day_bars(trader, seg, token, minutes, now, client=None, stale_ms=None):
             hm = smart.now_ist().strftime("%H:%M")
             closed = [b for b in index if S.add_min(b["start_ist"], 5) <= hm]
             if token == "777":
@@ -403,6 +421,52 @@ class EngineTest(unittest.TestCase):
         finally:
             e.store.db.close()
 
+    def test_a_history_fetched_partly_is_fetched_again_and_feed_volume_is_in_lots(self):
+        e = self.engine()
+        e.facts["NIFTY"]["fut"]["lot"] = 65
+        calls, seen, clock = [], [], [1000000.0]
+        bars = [{"start_ist": "09:15", "open": 1.0, "high": 2.0, "low": 0.5, "close": 1.5}]
+
+        fail = [False]
+
+        def hist(sym, now, s, cal=None):
+            calls.append(clock[0])
+            if fail[0]:
+                raise E.smart.SmartError("getaddrinfo failed")
+            if len(calls) == 1:                                    # the first fetch: a futures call failed
+                e.lc_partial[sym] = "2026-11-30: AB1004"
+            return []
+
+        def run(b, s, ann=None):
+            seen.append(b[-1]["volume"])
+            return []
+        feed = {"bars": [dict(bars[0], volume=65000.0)], "source": "feed", "partial": None}
+        try:
+            with mock.patch.object(e, "lc_history", hist), mock.patch.object(smart, "day_bars", lambda *a, **k: feed), \
+                    mock.patch.object(E.lorentzian, "run", run), mock.patch.object(E.time, "time", lambda: clock[0]):
+                now = datetime.datetime(2026, 11, 26, 9, 20, 5, tzinfo=smart.IST)
+                e.lc_records("NIFTY", bars, now, self.cfg)
+                self.assertEqual((len(calls), bool(e.lc["NIFTY"]["partial"])), (1, True))
+                clock[0] += 10
+                e.lc_records("NIFTY", bars, now, self.cfg)
+                self.assertEqual(len(calls), 1)                       # not before LC_HISTORY_RETRY_SEC
+                clock[0] += E.LC_HISTORY_RETRY_SEC
+                fail[0] = True                                         # the retry itself fails (review finding)
+                self.assertEqual(e.lc_records("NIFTY", bars, now, self.cfg), [])      # the partial model goes on
+                self.assertTrue(e.lc["NIFTY"]["partial"])
+                fail[0] = False
+                e.lc_records("NIFTY", bars, now, self.cfg)
+                self.assertEqual(len(calls), 2)                       # not straight away: retry_at moved on
+                clock[0] += E.LC_HISTORY_RETRY_SEC
+                e.lc_records("NIFTY", bars, now, self.cfg)
+                self.assertEqual((len(calls), e.lc["NIFTY"]["partial"]), (3, None))   # fetched again, whole now
+                clock[0] += 10 * E.LC_HISTORY_RETRY_SEC
+                e.lc_records("NIFTY", bars, now, self.cfg)
+                self.assertEqual(len(calls), 3)                       # a whole history is kept for the day
+            self.assertEqual(seen[0], 1000.0)                         # 65,000 units from the feed = 1,000 lots
+        finally:
+            e.store.db.close()
+
     def scan_at(self, e, hms, day_bars, run):
         now = datetime.datetime(2026, 11, 26, *hms, tzinfo=smart.IST)
         with mock.patch.object(smart, "now_ist", lambda pinned=None: now), \
@@ -422,7 +486,7 @@ class EngineTest(unittest.TestCase):
         index = [{k: r[k] for k in ("start_ist", "open", "high", "low", "close")} for r in day]
         until = ["09:35"]
 
-        def day_bars(trader, seg, token, minutes, now, client=None):
+        def day_bars(trader, seg, token, minutes, now, client=None, stale_ms=None):
             bars = [b for b in index if b["start_ist"] <= until[0]]
             return {"bars": [dict(b, volume=10000.0) for b in bars] if token == "777" else bars,
                     "source": "candles", "partial": None}

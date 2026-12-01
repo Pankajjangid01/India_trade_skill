@@ -11,8 +11,9 @@ Lots = floor(max loss / ((entry premium - premium stop) x lot size)), then one
 lot fewer at a time until the premium risk at the stop plus the round-trip
 charges (BUY at the entry, SELL at the stop, one brokerage per executed order)
 fits the max loss. The capital used (premium x quantity) stays within
-account.max_capital_per_trade_pct of capital and within --cash. The quantity is
-split by the freeze quantity into one entry per order you would type.
+account.max_capital_per_trade_pct of capital and within --cash, and the lots
+never exceed HARD_MAX_LOTS (2; account.max_lots_per_trade may only lower it).
+The quantity is split by the freeze quantity into one entry per order you would type.
 
 Exit codes: 0 = sized (written with --write), 1 = zero lots or an error.
 """
@@ -27,6 +28,13 @@ sys.path.insert(0, os.path.join(HERE, "..", "in-common"))
 import smart  # noqa: E402
 
 SOURCE = "plan.json + config.json + charges.json"
+HARD_MAX_LOTS = 2       # the owner's absolute maximum per trade (lots, not units); config may only lower it
+
+
+def max_lots(cfg):
+    """The lot cap: account.max_lots_per_trade, never above HARD_MAX_LOTS."""
+    want = (cfg.get("account") or {}).get("max_lots_per_trade")
+    return HARD_MAX_LOTS if want is None else max(0, min(int(want), HARD_MAX_LOTS))
 
 
 def D(v):
@@ -68,7 +76,8 @@ def size(plan, cfg, ch, cash=None):
     max_loss = (capital * risk_pct / 100).quantize(smart.PAISA)
     cap = (capital * cap_pct / 100).quantize(smart.PAISA)
     lot_cost = entry * lot
-    limits = [("max loss", int(max_loss // ((entry - stop) * lot))), ("capital cap", int(cap // lot_cost))]
+    limits = [("max loss", int(max_loss // ((entry - stop) * lot))), ("capital cap", int(cap // lot_cost)),
+              ("lot cap", max_lots(cfg))]
     if cash is not None:
         limits.append(("cash", int(max(D(cash), 0) // lot_cost)))
     decided, lots = min(limits, key=lambda kv: kv[1])

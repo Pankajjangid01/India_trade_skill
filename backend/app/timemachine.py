@@ -135,7 +135,10 @@ def ensure_timemachine_window(trader_dir, end_date_str, symbol, segment, token, 
                         failed.append(partial)
                     for d in run:
                         if d in got:
-                            store.put(symbol, token, d, got[d], now)
+                            if d < now.date().isoformat() and smart.cut_short(got[d]):   # used now, kept never
+                                failed.append("%s ends at %s, before the close" % (d, str(got[d][-1][0])[11:16]))
+                            else:
+                                store.put(symbol, token, d, got[d], now)
                             have[d] = got[d]
                             fetched.append(d)
             empty = sum(1 for d in dates if d in have and not have[d])

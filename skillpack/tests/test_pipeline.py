@@ -224,14 +224,14 @@ class OneTradingDay(unittest.TestCase):
         (o,) = self.read("orders.json")["orders"]
         self.assertEqual((o["ticket_id"], o["status"], o["lots"], o["quantity"], o["order_quantities"], o["limit_price"],
                           o["premium_stop"], o["target_premium"], o["underlying_stop"], o["target_underlying"]),
-                         ("T20261124-01", "DRAFT", 3, 195, [195], 155.7, 108.95, 249.2, 23515.0, 23657.5))
+                         ("T20261124-01", "DRAFT", 2, 130, [130], 155.7, 108.95, 249.2, 23515.0, 23657.5))   # 3 by risk: the 2-lot cap
         risk = re.search(r"Risk\s+Rs ([\d,.]+) at the stop \+ Rs ([\d,.]+) charges = Rs ([\d,.]+) of", sized)
         self.assertEqual(o["risk_inr"], {"premium_at_stop": rupees(risk.group(1)),
                                          "charges_round_trip": rupees(risk.group(2)), "total": rupees(risk.group(3))})
         self.assertEqual(o["capital_used_inr"], rupees(re.search(r"Capital used\s+Rs ([\d,.]+)", sized).group(1)))
         ch = self.read("charges.json")
-        trip = smart.option_charges("BUY", "155.70", 195, "NFO", ch)["total"] + \
-            smart.option_charges("SELL", "108.95", 195, "NFO", ch)["total"]
+        trip = smart.option_charges("BUY", "155.70", 130, "NFO", ch)["total"] + \
+            smart.option_charges("SELL", "108.95", 130, "NFO", ch)["total"]
         self.assertEqual(o["risk_inr"]["charges_round_trip"], float(trip))
 
         self.feed_to("09:42")
@@ -261,9 +261,9 @@ class OneTradingDay(unittest.TestCase):
         self.step(ticket, "close", "T20261124-01", "--price", "251.50", "--time", "10:55", "--reason", "target",
                   *at("10:56"))
         (t,) = self.read("state", "journal.json")["trades"]
-        buy = smart.option_charges("BUY", "155.70", 195, "NFO", ch)["total"]
-        sell = smart.option_charges("SELL", "251.50", 195, "NFO", ch)["total"]
-        gross = (Decimal("251.50") - Decimal("155.70")) * 195
+        buy = smart.option_charges("BUY", "155.70", 130, "NFO", ch)["total"]
+        sell = smart.option_charges("SELL", "251.50", 130, "NFO", ch)["total"]
+        gross = (Decimal("251.50") - Decimal("155.70")) * 130
         self.assertEqual((t["gross_pnl_inr"], t["charges_inr"], t["net_pnl_inr"]),
                          (float(gross), float(buy + sell), float(gross - buy - sell)))
         self.assertEqual(self.read("orders.json")["orders"][0]["status"], "CLOSED")

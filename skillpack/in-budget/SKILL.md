@@ -6,7 +6,8 @@ description: >-
   the trade plan (in-exit's plan.json: entry premium, premium stop, target) so
   the loss at the stop plus the round-trip charges fits your max loss per
   trade (account.risk_per_trade_pct of capital), caps the capital used at
-  account.max_capital_per_trade_pct and your free cash, splits the quantity by
+  account.max_capital_per_trade_pct and your free cash, never above 2 lots
+  (a hard cap; account.max_lots_per_trade may only lower it), splits the quantity by
   the exchange freeze quantity into one entry per order, and writes ONE DRAFT
   ticket to trader/orders.json for in-risk to check. Zero lots is a plain
   answer that shows what one lot would risk. It never places an order. Use
@@ -86,7 +87,7 @@ Sizing NIFTY01DEC2623500CE (NFO), Tue 2026-11-24 09:41 IST, computed from plan.j
   Not financial advice: rule matches and arithmetic, never a prediction.
   Capital        Rs 500,000.00; max loss Rs 5,000.00 a trade (1%); capital cap Rs 150,000.00 a trade (30%)
   One lot        65 units: costs Rs 7,306.00 at 112.40, risks Rs 2,250.74 at the stop 78.70 (Rs 2,190.50 premium + Rs 60.24 charges)
-  Lots           max loss 2, capital cap 20: 2 lots, decided by max loss
+  Lots           max loss 2, capital cap 20, lot cap 2: 2 lots, decided by max loss
   Orders         130 units in 1 order [130]; freeze 1801 allows 27 lots an order
   Risk           Rs 4,381.00 at the stop + Rs 73.28 charges = Rs 4,454.28 of Rs 5,000.00
   Capital used   Rs 14,612.00
@@ -108,7 +109,7 @@ Sizing NIFTY01DEC2623500CE (NFO), Tue 2026-11-24 09:41 IST, computed from plan.j
   Not financial advice: rule matches and arithmetic, never a prediction.
   Capital        Rs 200,000.00; max loss Rs 2,000.00 a trade (1%); capital cap Rs 60,000.00 a trade (30%)
   One lot        65 units: costs Rs 7,306.00 at 112.40, risks Rs 2,250.74 at the stop 78.70 (Rs 2,190.50 premium + Rs 60.24 charges)
-  Lots           max loss 0, capital cap 8: 0 lots, decided by max loss
+  Lots           max loss 0, capital cap 8, lot cap 2: 0 lots, decided by max loss
 No ticket: one lot risks Rs 2,250.74, over your Rs 2,000.00 max loss a trade.
 ```
 

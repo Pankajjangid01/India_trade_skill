@@ -339,3 +339,36 @@ class StartupTest(unittest.TestCase):
             self.assertEqual(at_sec(8), {"999": (150.0, "quote", 8.0)})
             at_sec(36)                                                     # failed again
             self.assertEqual(at_sec(40), {})                               # 40 s old: no price, not a fresh one
+
+    def test_a_feed_that_stopped_is_replaced_by_rest_candles_for_the_engine(self):
+        # 2026-12-01: the laptop's feed dropped (DNS) and the 13:20 bar was first seen at 14:00 from frozen feed bars
+        st = smart.TickStore(smart.trader_paths(self.dir)["db"])
+        t0 = int(at("09:15").timestamp() * 1000)
+        for k in range(126):                                                # one tick a minute, 09:15 to 11:20
+            st.add({"token": "1", "exchange_type": 1, "exch_ms": t0 + k * 60000 + 500, "ltp": 100.0 + k},
+                   t0 + k * 60000 + 500)
+        st.flush()
+        st.close()
+        rest = {DAY: [["%sT13:35:00+05:30" % DAY, 1.0, 2.0, 0.5, 1.5, 0]]}
+        with mock.patch.object(smart, "candles", lambda *a, **k: (rest, None)):
+            fed = smart.day_bars(self.dir, "NSE", "1", 5, at("13:45"), client=object())
+            self.assertEqual((fed["source"], fed["bars"][-1]["start_ist"]), ("feed", "11:15"))   # as before (in-entry)
+            got = smart.day_bars(self.dir, "NSE", "1", 5, at("13:45"), client=object(), stale_ms=60000)
+            self.assertEqual((got["source"], got["bars"][-1]["start_ist"]), ("candles", "13:35"))
+            live = smart.day_bars(self.dir, "NSE", "1", 5, at("11:20", 30), client=object(), stale_ms=60000)
+            self.assertEqual(live["source"], "feed")                        # a feed that ticks is still used
+
+    def test_feed_bars_with_an_outage_hole_are_replaced_by_rest_candles_for_the_engine(self):
+        st = smart.TickStore(smart.trader_paths(self.dir)["db"])
+        t0 = int(at("09:15").timestamp() * 1000)
+        for k in list(range(0, 125)) + list(range(165, 270)):              # no ticks 11:20 to 12:00, back until 13:44
+            st.add({"token": "1", "exchange_type": 1, "exch_ms": t0 + k * 60000 + 500, "ltp": 100.0 + k},
+                   t0 + k * 60000 + 500)
+        st.flush()
+        st.close()
+        rest = {DAY: [["%sT13:40:00+05:30" % DAY, 1.0, 2.0, 0.5, 1.5, 0]]}
+        with mock.patch.object(smart, "candles", lambda *a, **k: (rest, None)):
+            self.assertEqual(smart.day_bars(self.dir, "NSE", "1", 5, at("13:45", 2), client=object())["source"],
+                             "feed")                                         # in-entry: as before
+            got = smart.day_bars(self.dir, "NSE", "1", 5, at("13:45", 2), client=object(), stale_ms=60000)
+            self.assertEqual(got["source"], "candles")                       # the engine: the hole is not traded on

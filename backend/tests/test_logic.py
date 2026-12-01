@@ -335,6 +335,85 @@ class SimulatedDayTest(unittest.TestCase):
         self.assertEqual(e2.store.stats(DAY, ["ORB"])["ORB"]["completed"], 2)
         e2.store.db.close()
 
+    def test_profit_protection_halves_the_risk_then_moves_to_break_even(self):
+        # 2026-12-01 NIFTY PE: +1.19R by 10:31, then all the way down to the 30% premium stop (-Rs 14,733)
+        e = self.eng
+        self.run_at(at("13:55", 3), e.process, dict(SIG), self.cfg)        # long 150.50, premium stop 105.35: R 45.15
+        tid = e.store.open_trades()[0]["id"]
+        st = smart.TickStore(smart.trader_paths(self.dir)["db"])
+
+        def tick(hms, ltp):
+            ms = int(at(hms[:5], int(hms[6:])).timestamp() * 1000)
+            st.add({"token": "999", "exchange_type": 2, "exch_ms": ms, "ltp": ltp}, ms)
+            st.flush()
+
+        def watch(hms, ltp):
+            with mock.patch.object(e, "prices", lambda tb, now: {"999": (ltp, "feed", 0.1)}):
+                self.run_at(at(hms[:5], int(hms[6:])), e.monitor, at(hms[:5], int(hms[6:])), self.cfg)
+            return e.store.trade(tid)
+        e.market["NIFTY"] = {"ltp": 25950.0}                                 # the index between its stop and target
+        tick("13:55:30", 180.0)                                              # inside the entry minute: not counted
+        tick("13:56:10", 172.0)
+        tick("13:57:05", 168.0)                                              # the 13:56 bar closed: best 172 = +0.48R
+        self.assertEqual(watch("13:57:10", 168.0)["stop_premium"], 105.35)
+        tick("13:57:40", 175.0)
+        tick("13:58:05", 170.0)                                              # best 175 = +0.54R: half the risk
+        self.assertEqual(watch("13:58:10", 170.0)["stop_premium"], 127.9)    # 150.50 - 22.575, down to the tick
+        tick("13:58:40", 200.0)
+        tick("13:59:05", 190.0)                                              # best 200 = +1.10R: break-even
+        t = watch("13:59:10", 190.0)
+        self.assertEqual(t["stop_premium"], e.breakeven(t, 0.05))
+        self.assertTrue(150.5 < t["stop_premium"] <= 153.0)                  # entry + 1 lot's charges + half the spread
+        be = t["stop_premium"]
+        tick("13:59:40", 160.0)
+        tick("14:00:05", 158.0)
+        self.assertEqual(watch("14:00:10", 158.0)["stop_premium"], be)       # a lower high never lowers it
+        watch("14:00:40", round(be - 0.05, 2))                               # one tick through break-even
+        t = e.store.trade(tid)
+        self.assertEqual((t["status"], t["exit_reason"]), ("CLOSED", "PROTECT"))
+        self.assertLess(abs(t["net_pnl"]), 40)                                # about Rs 0, not the 30% premium stop
+        self.assertEqual(e.store.signal(t["signal_id"])["meta"]["plan"]["premium_stop"], 105.35)  # kept as planned
+        st.close()
+
+    def test_protection_reads_the_bar_that_just_closed_on_the_exchange_minute(self):
+        # review finding: keyed on the local minute, the first check of a minute could run before the feed's
+        # first tick of it was stored, and the bar that had just closed waited a whole minute more
+        e = self.eng
+        self.run_at(at("13:55", 3), e.process, dict(SIG), self.cfg)        # long 150.50, R 45.15
+        tid = e.store.open_trades()[0]["id"]
+        st = smart.TickStore(smart.trader_paths(self.dir)["db"])
+
+        def tick(ms_after_1356, ltp):
+            ms = int(at("13:56").timestamp() * 1000) + ms_after_1356
+            st.add({"token": "999", "exchange_type": 2, "exch_ms": ms, "ltp": ltp}, ms)
+            st.flush()
+
+        def watch(hm, sec, ltp):
+            with mock.patch.object(e, "prices", lambda tb, now: {"999": (ltp, "feed", 0.1)}):
+                self.run_at(at(hm, sec), e.monitor, at(hm, sec), self.cfg)
+            return e.store.trade(tid)
+        e.market["NIFTY"] = {"ltp": 25950.0}
+        tick(10000, 177.0)                                                    # the 13:56 bar: high 177 = +0.59R
+        tick(59800, 176.0)
+        self.assertEqual(watch("13:57", 0, 176.0)["stop_premium"], 105.35)  # the exchange is still in 13:56
+        tick(60300, 175.0)                                                    # 13:57:00.3: 13:56 has closed
+        self.assertEqual(watch("13:57", 1, 175.0)["stop_premium"], 127.9)   # the same local minute: raised now
+        t = watch("13:57", 30, 127.85)                                        # back through the reduced stop
+        self.assertEqual((t["status"], t["exit_reason"]), ("CLOSED", "SL_PROTECT"))   # under the entry: a stop-loss
+        st.close()
+
+    def test_never_more_than_2_lots_however_big_the_account(self):
+        # 2026-12-01 opened 13 and 15 lots: 3% of capital / a cheap premium. Lots, not units: 2 x 65 = 130
+        e = self.eng
+        cfg = dict(self.cfg, account=dict(self.cfg["account"], capital_inr=5000000, risk_per_trade_pct=3,
+                                          max_capital_per_trade_pct=40, max_lots_per_trade=9))
+        self.run_at(at("13:55", 3), e.process, dict(SIG), cfg)
+        t = e.store.open_trades()[0]
+        self.assertEqual((t["lots"], t["quantity"], t["order_qtys"]), (2, 130, [130]))
+        meta = e.store.signal(SIG["id"])["meta"]
+        self.assertEqual(meta["sized_by"], "lot cap")
+        self.assertGreater(meta["lot_limits"]["max loss"], 20)                   # what the risk rule alone allowed
+
     def test_demo_mode_raises_the_limits_and_leaves_the_saved_ones(self):
         from app import engine as E
         cfg = dict(self.cfg, account=dict(self.cfg["account"], max_trades_per_day=3, max_daily_loss_pct=2.0,

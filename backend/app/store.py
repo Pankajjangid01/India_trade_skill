@@ -130,6 +130,11 @@ class Store:
             self.db.execute("UPDATE trades SET stop_underlying = ? WHERE id = ? AND status = 'OPEN'",
                             (stop_underlying, tid))
 
+    def set_premium_stop(self, tid, stop_premium):
+        """Profit protection's raised premium stop (the signal's plan keeps the initial one)."""
+        with self.lock, self.db:
+            self.db.execute("UPDATE trades SET stop_premium = ? WHERE id = ? AND status = 'OPEN'", (stop_premium, tid))
+
     def close_trade(self, tid, price, when, reason, gross, charges, net):
         """True only for the call that actually closed it."""
         with self.lock, self.db:

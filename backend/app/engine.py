@@ -28,6 +28,7 @@ import subprocess
 import sys
 import threading
 import time
+from decimal import Decimal
 
 from app import config, lorentzian, paper, research, skills, timemachine
 from app import strategies as strat
@@ -40,6 +41,8 @@ LIVE_TICK_SEC = 15          # an older feed tick is not used for exits: REST quo
 QUOTE_EVERY_SEC = 5
 QUOTE_STALE_SEC = 30        # a REST quote older than this is no price: the calls since have failed
 BAR_RETRY_SEC = 10
+LC_HISTORY_RETRY_SEC = 300  # LORENTZIAN: a history fetched partly is fetched again after this
+FEED_STALE_MS = 60000       # smart.day_bars: a feed this long without a tick has stopped, getCandleData instead
 BAR_LATE_SEC = 120          # a bar still missing this long after its close is logged (it is still waited for)
 OPENING = "opening the paper trade"
 LOGIN_RETRY_SEC = 60
@@ -48,6 +51,12 @@ ALERTS_EVERY_SEC = 60
 # saved settings are not changed). Per-trade risk, i.e. the lot sizing, is not touched.
 DEMO_ACCOUNT = {"max_trades_per_day": 30, "max_daily_loss_pct": 10.0, "max_consecutive_losses": 10}
 DEMO_STRATEGY_TRADES = 6
+# exit.protect_*: profit protection on the option premium (engine.protect). From the 2026-12-01 audit, part 2: on the
+# 43 calls of 27 Nov - 1 Dec it beat the fixed stops at 2 lots and at the real lots, and stopped no winner early;
+# 64 of 72 neighbouring settings did too. Locking a share of the peak, ATR or swing trails cut more winners than
+# they saved on these paths. R = the entry less the initial premium stop.
+PROTECT_DEFAULTS = {"protect_enabled": True, "protect_peak": "high", "protect_reduce_at_r": 0.5,
+                    "protect_reduce_stop_r": -0.5, "protect_breakeven_at_r": 1.0}
 PROBE_RETRY_SEC = 300      # in-setup probe again while quotes or the stream are unconfirmed (pre-open may not tick)
 NEEDS = ("quote_options", "stream")   # probe-confirmed features the engine needs: the option pick, the live feed
 OPTIONS_NOTE = ("No historical option prices: Angel One's getCandleData serves contracts that still trade, not "
@@ -71,6 +80,11 @@ def last_closed_bar(now):
     m = (now.hour * 60 + now.minute) - 555
     idx = min(m // 5 - 1, 74)          # 74 = the 15:25 bar, the last of the day
     return None if idx < 0 else "%02d:%02d" % divmod(555 + 5 * idx, 60)
+
+
+def protect_cfg(cfg):
+    ex = cfg.get("exit") or {}
+    return {k: v if ex.get(k) is None else ex[k] for k, v in PROTECT_DEFAULTS.items()}
 
 
 def demo_cfg(cfg):
@@ -226,9 +240,9 @@ class Engine:
         self.subscribed = None
         self.tm_window, self.tm_cache, self.master_rows, self.bars = None, {}, None, {}
         self.oi = {}                                    # OI_PCR: {symbol: {bar: oi_record}} for today
-        self.lc, self.lc_job = {}, None                 # LORENTZIAN: {symbol: today's model and view}, the backtest
+        self.lc, self.lc_job, self.lc_partial = {}, None, {}                 # LORENTZIAN: {symbol: today's model and view}, the backtest
         self.waited = set()                             # (day, symbol, what, bar) logged as late (once)
-        self.next_probe, self.signal_base, self.paths_day = 0.0, {}, None   # signal_base: {trade: (entry, stop, spread)}
+        self.next_probe, self.signal_base, self.paths_day, self.protect_min = 0.0, {}, None, {}   # signal_base: {trade: (entry, stop, spread)}
         self.background, self.news_day, self.next_alerts = skills.Background(), None, 0.0        # in-timemachine: the rolling window store, verdicts by day
         self.status = {"phase": None, "phase_reason": None, "last_cycle_ist": None, "last_error": None,
                        "errors": 0, "started_at": None, "cycles": 0}
@@ -420,7 +434,8 @@ class Engine:
             facts[s] = {"token": str(f["index_token"]), "segment": f["index_segment"],
                         # LORENTZIAN's volume: index candles have none, the near-month futures have it
                         "fut": {"token": str(fut["token"]), "segment": smart.segment(fut["exch_seg"]),
-                                "symbol": fut["symbol"], "expiry": str(smart.expiry_date(fut["expiry"]))} if fut else None,
+                                "symbol": fut["symbol"], "expiry": str(smart.expiry_date(fut["expiry"])),
+                                "lot": int(float(fut.get("lotsize") or 1))} if fut else None,
                         "expiry_today": bool(exps) and exps[0][0] == day,
                         "expiries": sorted({str(smart.expiry_date(r.get("expiry"))) for r in rows
                                             if r.get("instrumenttype") == "OPTIDX" and r.get("name") == s
@@ -526,10 +541,13 @@ class Engine:
             opt = px.get(t["token"], (None,))[0]
             und = (self.market.get(t["symbol"]) or {}).get("ltp")
             self.store.mark(t["id"], opt, now.isoformat() if opt else None, und)
+            protected = self.protect(t, cfg, now)
             trailed = self.trail(t, strat.strategy_cfg(cfg, t["strategy"]))
             reason = paper.exit_reason(t, opt, und, hm)
             if reason == "SL_UNDERLYING" and trailed:
                 reason = "TRAIL_STOP"
+            elif reason == "SL_PREMIUM" and protected:          # under the entry it is still a stop-loss
+                reason = "PROTECT" if t["stop_premium"] >= t["entry_price"] else "SL_PROTECT"
             if not reason and paper.no_progress(t, self.bars.get(t["symbol"]), now):
                 reason = "NO_PROGRESS"
             if not reason and hm >= "15:30":
@@ -548,7 +566,7 @@ class Engine:
         the index stop follows that best at trail_r x the risk (0: the fill, break-even), only ever tightening.
         As research tested it: computed from closed bars only, so the new stop applies from the next bar.
         Returns True when this trade's stop has moved from the signal's (now or earlier)."""
-        entry, stop0, _ = self.base(t)
+        entry, stop0 = self.base(t)[:2]
         trig = float(s.get("trail_trigger_r") or 0)
         if trig > 0 and entry and stop0 and entry != stop0:
             bull, planned = t["direction"] == "bullish", abs(entry - stop0)
@@ -568,13 +586,61 @@ class Engine:
         return stop0 is not None and abs(t["stop_underlying"] - stop0) > 1e-9
 
     def base(self, t):
-        """(entry, stop, spread_pct) of the trade's signal: the original index stop and the pick's spread. Cached."""
+        """(entry, stop, spread_pct, premium stop) of the trade's signal: the original index stop, the pick's spread
+        and the plan's initial premium stop (the trade's own may have been raised by protect). Cached."""
         b = self.signal_base.get(t["id"])
         if b is None:
             row = self.store.signal(t["signal_id"]) or {}
+            meta = row.get("meta") or {}
             b = self.signal_base[t["id"]] = (row.get("entry_underlying"), row.get("stop_underlying"),
-                                             ((row.get("meta") or {}).get("pick") or {}).get("spread_pct"))
+                                             (meta.get("pick") or {}).get("spread_pct"),
+                                             (meta.get("plan") or {}).get("premium_stop") or t["stop_premium"])
         return b
+
+    def protect(self, t, cfg, now):
+        """Profit protection on the option premium (PROTECT_DEFAULTS, config exit.protect_*). Once the best 1-minute
+        high since the entry minute (protect_peak "close": the best close) is protect_reduce_at_r x R above the
+        entry, the premium stop rises to entry + protect_reduce_stop_r x R (-0.5: half the risk); at
+        protect_breakeven_at_r x R to break-even (the entry plus a unit's round-trip charges, grossed up for the
+        estimated-bid exit). As tested: decided once a minute on closed bars, only ever raised. True when the stop
+        sits above the initial one (its exit is labelled PROTECT)."""
+        x = protect_cfg(cfg)
+        stop0 = float(self.base(t)[3])
+        entry = float(t["entry_price"])
+        # once per minute of the EXCHANGE clock: the local minute can turn before the feed's first tick of the
+        # minute is stored, and the bar that just closed would wait a whole minute more
+        now_ms = int(now.timestamp() * 1000)
+        ex_now = min(smart.exchange_clock(self.p["db"]) or now_ms, now_ms)
+        risk, minute = entry - stop0, ex_now // 60000
+        if x["protect_enabled"] and risk > 0 and self.protect_min.get(t["id"]) != minute:
+            self.protect_min[t["id"]] = minute
+            since = (int(datetime.datetime.fromisoformat(t["entry_time"]).timestamp()) // 60 + 1) * 60000
+            bars = smart.read_bars(self.p["db"], t["token"], 1, since, ex_now)
+            if bars:
+                peak = max(b[4] if x["protect_peak"] == "close" else b[2] for b in bars)
+                gain, tick = (peak - entry) / risk, (t.get("instrument") or {}).get("tick_size") or 0.05
+                new = None
+                if 0 < float(x["protect_breakeven_at_r"]) <= gain:
+                    new = self.breakeven(t, tick)
+                elif 0 < float(x["protect_reduce_at_r"]) <= gain:
+                    new = float(smart.round_tick(entry + float(x["protect_reduce_stop_r"]) * risk, tick, "down"))
+                if new is not None and new > t["stop_premium"]:
+                    log.info("PROTECT %s %s: premium stop %.2f -> %.2f (best %.2f since entry, +%.2fR)", t["id"],
+                             t["tradingsymbol"], t["stop_premium"], new, peak, gain)
+                    self.store.set_premium_stop(t["id"], new)
+                    t["stop_premium"] = new
+        return t["stop_premium"] > stop0 + 1e-9
+
+    def breakeven(self, t, tick):
+        """The premium whose estimated-bid exit nets about Rs 0: the entry plus the round-trip charges a unit, over
+        (1 - half the pick's spread)."""
+        ch = smart.read_json(self.p["charges"], {}) or {}
+        e = Decimal(str(t["entry_price"]))
+        unit = e + size.round_trip(t["order_qtys"], e, e, smart.segment(t["segment"]), ch) / Decimal(t["quantity"])
+        spread = self.base(t)[2]
+        if spread:
+            unit = unit / (1 - Decimal(str(spread)) / 200)
+        return float(smart.round_tick(unit, tick, "up"))
 
     def close(self, t, price, reason, now):
         # a real sell gets the bid: the LTP less half the spread the pick measured (the feed carries no bid)
@@ -617,7 +683,7 @@ class Engine:
                 continue
             oi = self.oi_records(s, expected, now, cfg)      # right at the bar close, before the bars arrive
             f = self.facts[s]
-            d = smart.day_bars(self.trader, f["segment"], f["token"], 5, now, self.client)
+            d = smart.day_bars(self.trader, f["segment"], f["token"], 5, now, self.client, stale_ms=FEED_STALE_MS)
             bars = strat.clean_bars(d["bars"])
             self.bars[s] = bars                             # for in-exit's no-progress exit in monitor()
             m = self.market.setdefault(s, {"symbol": s})
@@ -735,14 +801,30 @@ class Engine:
         n = math.ceil(int(s["max_bars_back"]) / research.FULL_DAY_BARS) + 2
         w = timemachine.history_window(self.trader, f["segment"], f["token"], self.client, n, now, cal, seed_day=False)
         idx = {d: w["bars"][d] for d in w["dates"] if w["bars"].get(d)}
+        if w.get("partial"):
+            log.warning("LORENTZIAN %s index history partial: %s (the model is rebuilt in %d s)", sym, w["partial"],
+                        LC_HISTORY_RETRY_SEC)
+            self.lc_partial[sym] = w["partial"]
         fut = {}
         if f.get("fut") and idx:
             fut, partial = smart.candles(self.client, self.p["cache"], f["fut"]["segment"], f["fut"]["token"],
                                          "FIVE_MINUTE", datetime.date.fromisoformat(min(idx)),
                                          datetime.date.fromisoformat(max(idx)), now)
+            short = [d for d, rows in sorted(fut.items()) if d < now.date().isoformat() and smart.cut_short(rows)]
+            partial = "; ".join(filter(None, [partial] + ["%s ends before the close" % d for d in short])) or None
             if partial:
-                log.warning("LORENTZIAN %s futures history partial: %s", sym, partial)
+                log.warning("LORENTZIAN %s futures history partial: %s (the model is rebuilt in %d s)", sym, partial,
+                            LC_HISTORY_RETRY_SEC)
+                self.lc_partial[sym] = partial
         return lorentzian.dataset(idx, fut, now.date().isoformat(), s["max_bars_back"])
+
+    def lc_model(self, sym, now, s, key):
+        """Today's model state: the history (lc_history), a fresh Ann, and whether the history came partly."""
+        self.lc_partial.pop(sym, None)
+        hist = self.lc_history(sym, now, s)
+        return {"key": key, "hist": hist, "partial": self.lc_partial.pop(sym, None),
+                "retry_at": time.time() + LC_HISTORY_RETRY_SEC,
+                "ann": lorentzian.Ann(s["neighbors_count"], s["max_bars_back"]), "view": None}
 
     def lc_records(self, sym, bars, now, cfg):
         """lorentzian.run over the history and today's closed bars (index OHLC, futures volume): one model per index
@@ -755,15 +837,27 @@ class Engine:
         key = json.dumps([self.day, s], sort_keys=True)
         st = self.lc.get(sym)
         try:
+            # a history fetched partly (a failed futures call) is fetched again until whole: 2026-12-01's model had
+            # no 30-Nov futures volume at all and kept it the whole day
             if st is None or st["key"] != key:
-                st = self.lc[sym] = {"key": key, "hist": self.lc_history(sym, now, s),
-                                     "ann": lorentzian.Ann(s["neighbors_count"], s["max_bars_back"]), "view": None}
+                st = self.lc[sym] = self.lc_model(sym, now, s, key)
+            elif st.get("partial") and time.time() >= st["retry_at"]:
+                try:
+                    st = self.lc[sym] = self.lc_model(sym, now, s, key)
+                except Exception as e:                  # the partial model goes on; tried again later
+                    st["retry_at"] = time.time() + LC_HISTORY_RETRY_SEC
+                    log.warning("LORENTZIAN %s history fetch failed again: %s: %s", sym, type(e).__name__, e)
                 log.info("LORENTZIAN %s: %d history bars from %s, %d with futures volume", sym, len(st["hist"]),
                          st["hist"][0]["date"] if st["hist"] else "-", sum(1 for b in st["hist"] if b["volume"]))
             fut, fb = self.facts[sym].get("fut"), {}
             if fut:
-                fb = {b["start_ist"]: b for b in smart.day_bars(self.trader, fut["segment"], fut["token"], 5, now,
-                                                               self.client)["bars"]}
+                d = smart.day_bars(self.trader, fut["segment"], fut["token"], 5, now, self.client, stale_ms=FEED_STALE_MS)
+                # the feed counts units, getCandleData lots (1 Dec: feed / candle = 65, the lot size): today's
+                # volume in the history's unit, or RVOL compares the two
+                # ponytail: measured for NFO only (BFO's ratio unverified): SENSEX feed volume is left as it comes
+                per = (fut.get("lot") or 1) if d["source"] == "feed" and fut["segment"] == "NFO" else 1
+                fb = {b["start_ist"]: dict(b, volume=b["volume"] / per if b.get("volume") else b.get("volume"))
+                      for b in d["bars"]}
             today = []
             for b in bars:
                 x = fb.get(b["start_ist"]) or {}
@@ -870,7 +964,7 @@ class Engine:
             if sym not in self.facts:
                 raise EngineError("%s is not in today's instrument master" % sym)
             f = self.facts[sym]
-            d = smart.day_bars(self.trader, f["segment"], f["token"], 5, now, self.client)
+            d = smart.day_bars(self.trader, f["segment"], f["token"], 5, now, self.client, stale_ms=FEED_STALE_MS)
             one = dict(cfg, strategies=dict(cfg.get("strategies") or {}, LORENTZIAN=dict(s, enabled=True,
                                                                                     symbols=sym)))
             recs = self.lc_records(sym, strat.clean_bars(d["bars"]), now, one)
@@ -1088,7 +1182,10 @@ class Engine:
         ch = smart.read_json(self.p["charges"], {}) or {}
         z = paper.sizing(entry, pstop, inst, cfg, ch)
         meta.update(lots=z["lots"], sized_by=z["decided"], max_loss_inr=float(z["max_loss"]),
-                    risk_inr=float(z["premium_risk"] + z["charges"]))
+                    risk_inr=float(z["premium_risk"] + z["charges"]), lot_limits=dict(z["limits"]))
+        if z["decided"] == "lot cap":
+            log.info("LOT CAP %s: %s by the other limits, capped to %d lot(s)", sig["id"],
+                     ", ".join("%s %d" % kv for kv in z["limits"] if kv[0] != "lot cap"), z["lots"])
         if z["lots"] < 1:
             return self._reject(sig, "one lot of %s risks more than the max loss Rs %s (%s)" % (
                 inst.get("tradingsymbol"), z["max_loss"], z["decided"]), meta)
@@ -1123,11 +1220,19 @@ class Engine:
         if result["verdict"] == "BLOCK":
             return self._reject(sig, "in-risk BLOCK: %s" % "; ".join(result["reasons"]), meta)
 
+        # the last check before the trade exists: lots within the cap and quantity = lots x the lot size
+        cap, lot = size.max_lots(cfg), int(inst["lot_size"])
+        if not 1 <= z["lots"] <= cap or sum(z["qtys"]) != z["lots"] * lot:
+            log.error("REFUSED %s: %d lot(s), quantity %d (lot size %d, cap %d lots)", sig["id"], z["lots"],
+                      sum(z["qtys"]), lot, cap)
+            return self._reject(sig, "refused: %d lot(s) / quantity %d breaks the %d-lot cap or lots x lot size %d"
+                                % (z["lots"], sum(z["qtys"]), cap, lot), meta)
         flat = plan["flat_by"]
         t = {"id": tid, "signal_id": sig["id"], "date": self.day,
              "strategy": sig["strategy"], "symbol": sym, "direction": side, "tradingsymbol": inst["tradingsymbol"],
              "token": str(inst["token"]), "segment": inst["segment"], "instrument": inst, "lots": z["lots"],
-             "quantity": sum(z["qtys"]), "order_qtys": z["qtys"], "entry_price": entry, "entry_time": now.isoformat(),
+             "quantity": sum(z["qtys"]), "order_qtys": z["qtys"], "entry_price": entry,
+             "entry_time": smart.parse_ist(pick["as_of_ist"]).isoformat(),     # when the ask was quoted: the fill
              "entry_underlying": sig["entry_underlying"], "stop_premium": pstop, "target_premium": ptarget,
              "stop_underlying": sig["stop_underlying"], "target_underlying": sig["target_underlying"],
              "flat_by": flat, "status": "OPEN", "no_progress_bars": plan.get("no_progress_bars")}

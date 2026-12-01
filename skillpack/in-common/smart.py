@@ -1157,6 +1157,13 @@ def _spans(days, max_days):
     return out
 
 
+def cut_short(rows, minutes=5):
+    """True for an intraday past day whose bars stop before 15:15: fetched before Angel One had it all (2026-11-30's
+    futures ended at 12:45). candles() never caches one; callers that keep days (the time machine) or need whole
+    days (LORENTZIAN's history) treat it as not fetched yet."""
+    return minutes < 1440 and bool(rows) and str(rows[-1][0])[11:16] < "15:15"
+
+
 def candles(client, cache_dir, exchange, token, interval, start, end, now):
     """Closed candles for the IST dates start..end: ({"YYYY-MM-DD": [[time, o, h, l, c, v], ...]}, partial).
     Past days come from the cache and are cached forever once fetched (an empty
@@ -1174,10 +1181,12 @@ def candles(client, cache_dir, exchange, token, interval, start, end, now):
         if key not in months:
             months[key] = read_json(os.path.join(folder, key + ".json"), {}) or {}
         return months[key]
+    def partial(rows):              # a past day cut short is neither cached nor trusted from the cache
+        return cut_short(rows, minutes)
     today, out, missing, d = now.date(), {}, [], start
     while d <= end:
         cached = month(d).get(d.isoformat()) if d < today else None
-        if cached is None:
+        if cached is None or partial(cached):
             missing.append(d)
         else:
             out[d.isoformat()] = cached
@@ -1196,8 +1205,9 @@ def candles(client, cache_dir, exchange, token, interval, start, end, now):
         for day in span:
             rows = by_day.get(day.isoformat(), [])
             if day < today:
-                month(day)[day.isoformat()] = rows
-                touched.add(day.strftime("%Y-%m"))
+                if not partial(rows):
+                    month(day)[day.isoformat()] = rows
+                    touched.add(day.strftime("%Y-%m"))
             else:
                 rows = [b for b in rows if parse_ist(b[0]) + datetime.timedelta(minutes=minutes) <= now]
             out[day.isoformat()] = rows
@@ -1404,7 +1414,7 @@ INTERVAL_NAMES = {1: "ONE_MINUTE", 3: "THREE_MINUTE", 5: "FIVE_MINUTE", 10: "TEN
                   30: "THIRTY_MINUTE", 60: "ONE_HOUR"}
 
 
-def day_bars(trader, exchange, token, minutes, now, client=None):
+def day_bars(trader, exchange, token, minutes, now, client=None, stale_ms=None):
     """Today's closed N-minute bars for one token, from the live feed when it has
     today's data from 09:15, else from getCandleData through the candle cache (a
     feed started late cannot rebuild the opening range; without a client its
@@ -1414,12 +1424,17 @@ def day_bars(trader, exchange, token, minutes, now, client=None):
     p = trader_paths(trader)
     anchor = int(now.replace(hour=9, minute=15, second=0, microsecond=0).timestamp() * 1000)
     now_ms = int(now.timestamp() * 1000)
-    clock = exchange_clock(p["db"])
-    if clock and clock >= anchor:
+    clock, late_at = exchange_clock(p["db"]), None
+    # stale_ms (the engine): a feed without a tick that long has stopped (a dropped connection), so getCandleData
+    # is read instead; its bars would stay frozen at the outage (2026-12-01: 13:20 to 14:00 unseen)
+    if clock and clock >= anchor and not (stale_ms and client is not None and now_ms - clock > stale_ms):
         rows = read_bars(p["db"], token, minutes, anchor, min(clock, now_ms))
         late = bool(rows) and rows[0][0] > anchor
+        # stale_ms (the engine): bars missing in the middle (the feed reconnected after an outage) are not used either
+        hole = bool(stale_ms and client is not None and rows and
+                    len(rows) < (rows[-1][0] - rows[0][0]) // (minutes * 60000) + 1)
         late_at = datetime.datetime.fromtimestamp(rows[0][0] / 1000, IST).strftime("%H:%M") if late else None
-        if rows and not (late and client is not None):
+        if rows and not (late and client is not None) and not hole:
             return {"bars": [{"start_ist": datetime.datetime.fromtimestamp(b[0] / 1000, IST).strftime("%H:%M"),
                               "start_ms": b[0], "open": b[1], "high": b[2], "low": b[3], "close": b[4],
                               "volume": b[5]} for b in rows], "source": "feed",

@@ -79,6 +79,21 @@ class WindowTest(unittest.TestCase):
         return tmi.ensure_timemachine_window(self.dir, end, "NIFTY", "NSE", "99926000", client, at(today), 60, CAL,
                                              store=store)
 
+    def test_a_day_cut_short_is_used_but_never_kept(self):
+        # 2026-11-30: a past day served only up to 12:45 must not be stored for good
+        class Short(FakeClient):
+            def call(self, endpoint, body):
+                r = FakeClient.call(self, endpoint, body)
+                r.data = [x for x in r.data if not (x[0].startswith("2026-11-25") and x[0][11:16] > "12:45")]
+                return r
+        w = self.ensure(Short(), "2026-11-26")
+        self.assertIn("2026-11-25 ends at 12:45, before the close", w["partial"])
+        self.assertTrue(w["bars"]["2026-11-25"])                                  # used this time
+        self.assertNotIn("2026-11-25", tmi.Window(self.dir).days("NIFTY", "99926000"))   # never kept
+        c = FakeClient()
+        w2 = self.ensure(c, "2026-11-26")
+        self.assertEqual((c.calls, w2["partial"]), ([("2026-11-25", "2026-11-25")], None))   # only that day again
+
     def test_first_run_then_roll_one_day(self):
         c = FakeClient()
         w = self.ensure(c, "2026-11-26")                       # Thursday: the window ends Wed 2026-11-25

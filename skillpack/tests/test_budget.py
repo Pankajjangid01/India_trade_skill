@@ -103,44 +103,46 @@ class Budget(unittest.TestCase):
         self.account(capital_inr=440000)
         code, out, _ = self.run_size("--write")
         self.assertEqual(code, 0)
-        self.assertIn("  Lots           max loss 2, capital cap 18: 1 lot, decided by max loss with charges", out)
+        self.assertIn("  Lots           max loss 2, capital cap 18, lot cap 2: 1 lot, decided by max loss with charges", out)
         o = self.only_order()
         self.assertEqual((o["lots"], o["quantity"]), (1, 65))
         self.assertEqual(o["risk_inr"], {"premium_at_stop": 2190.5, "charges_round_trip": 60.24, "total": 2250.74})
 
     def test_the_freeze_split_pays_a_brokerage_per_order(self):
-        # a freeze of 131 allows 2 lots an order; max loss 12,000 fits 5 lots: 10,952.50 + 2 x 73.28 + 60.24
+        # a freeze of 100 allows 1 lot an order: the 2 capped lots are 2 orders, each with its own brokerage
         self.account(capital_inr=1200000)
-        self.edit("plan.json", lambda p: p["instrument"].update(freeze_qty=131))
+        self.edit("plan.json", lambda p: p["instrument"].update(freeze_qty=100))
         code, out, _ = self.run_size("--write")
         self.assertEqual(code, 0)
-        self.assertIn("  Orders         325 units in 3 orders [130, 130, 65]; freeze 131 allows 2 lots an order", out)
         o = self.only_order()
-        self.assertEqual((o["lots"], o["quantity"], o["order_quantities"]), (5, 325, [130, 130, 65]))
-        self.assertEqual(o["risk_inr"], {"premium_at_stop": 10952.5, "charges_round_trip": 206.8, "total": 11159.3})
+        self.assertEqual((o["lots"], o["quantity"], o["order_quantities"]), (2, 130, [65, 65]))
+        self.assertEqual(o["risk_inr"], {"premium_at_stop": 4381.0, "charges_round_trip": 120.48, "total": 4501.48})
 
-    def test_the_real_freeze_quantity_splits_a_big_size(self):
-        # NIFTY's 1801 allows 27 lots an order; max loss 65,000 fits 29 lots by premium, charges included
+    def test_the_lot_cap_holds_however_big_the_max_loss(self):
+        # max loss 65,000 fits 29 lots by premium: never more than 2 lots (lots, not units: 2 x 65 = 130)
         self.account(capital_inr=6500000)
-        self.run_size("--write")
-        o = self.only_order()
-        self.assertEqual((o["lots"], o["order_quantities"]), (29, [1755, 130]))
-        r = o["risk_inr"]
-        self.assertAlmostEqual(r["total"], r["premium_at_stop"] + r["charges_round_trip"], places=2)
-        self.assertLessEqual(r["total"], 65000)
+        code, out, _ = self.run_size("--write")
+        self.assertIn("lot cap 2: 2 lots, decided by lot cap", out)
+        self.assertEqual((self.only_order()["lots"], self.only_order()["order_quantities"]), (2, [130]))
+        cfg = smart.read_json(os.path.join("trader", "config.json"))
+        plan = smart.read_json(os.path.join("trader", "plan.json"))
+        ch = smart.read_json(os.path.join("trader", "charges.json"))
+        for want, got in ((5, 2), (1, 1), (None, 2)):                     # config may lower the cap, never raise it
+            cfg["account"]["max_lots_per_trade"] = want
+            self.assertEqual(size.size(plan, cfg, ch)["lots"], got, want)
 
     def test_the_capital_cap_decides(self):
         # max loss 5% of 1,00,000 = 5,000 fits 2 lots; the 10% cap (10,000) buys 1 lot of 7,306.00
         self.account(capital_inr=100000, risk_per_trade_pct=5, max_capital_per_trade_pct=10)
         code, out, _ = self.run_size("--write")
         self.assertEqual(code, 0)
-        self.assertIn("  Lots           max loss 2, capital cap 1: 1 lot, decided by capital cap", out)
+        self.assertIn("  Lots           max loss 2, capital cap 1, lot cap 2: 1 lot, decided by capital cap", out)
         self.assertEqual(self.only_order()["capital_used_inr"], 7306.0)
 
     def test_cash_caps_the_capital_used(self):
         code, out, _ = self.run_size("--cash", "10000", "--write")
         self.assertEqual(code, 0)
-        self.assertIn("  Lots           max loss 2, capital cap 20, cash 1: 1 lot, decided by cash", out)
+        self.assertIn("  Lots           max loss 2, capital cap 20, lot cap 2, cash 1: 1 lot, decided by cash", out)
         self.assertEqual(self.only_order()["lots"], 1)
 
     def test_zero_lots_says_what_one_lot_risks_and_writes_nothing(self):

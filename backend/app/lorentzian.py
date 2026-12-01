@@ -305,8 +305,23 @@ def feature_names(s):
 
 
 def rvol_series(vol, n):
-    ma = sma(vol, n)
+    """RVOL = volume / the SMA of the last n bars WITH futures volume. A bar without volume is skipped, not a reason
+    to lose RVOL for the next n bars (2026-11-30/12-01: missing bars froze the model, see _carry). A bar without
+    volume has no RVOL (the volume filter rejects it); its average is the one before it. Complete volume: the same
+    numbers as sma(vol, n), bit for bit."""
+    ma, have = [], iter(sma([v for v in vol if v == v], n))
+    for v in vol:
+        ma.append(next(have) if v == v else ma[-1] if ma else NAN)
     return [_div(v, m) if v == v and m == m else NAN for v, m in zip(vol, ma)], ma
+
+
+def _carry(xs):
+    """The last valid value over NaN: the RVOL feature of a bar without futures volume. A NaN feature makes every
+    neighbor distance NaN, so none qualifies and the prediction freezes at the previous bar's (1 Dec: -16 all day)."""
+    out = []
+    for x in xs:
+        out.append(x if x == x or not out else out[-1])
+    return out
 
 
 def run(bars, s, ann=None):
@@ -328,7 +343,7 @@ def run(bars, s, ann=None):
     feats = [series_from(s["f%d" % k], c, h, l, hlc3, int(s["f%d_a" % k]), int(s["f%d_b" % k]))
              for k in range(1, int(s["feature_count"]) + 1)]
     if s.get("use_rvol_feature"):
-        feats.append(normalize(rvol_series(vol, int(s["rvol_feature_period"]))[0]))
+        feats.append(normalize(_carry(rvol_series(vol, int(s["rvol_feature_period"]))[0])))
     rows = list(zip(*feats))
     labels = [0 if i < 4 else (-1 if src[i - 4] < src[i] else 1 if src[i - 4] > src[i] else 0) for i in range(n)]
 

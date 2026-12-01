@@ -9,6 +9,7 @@ const FIELDS: Record<string, [string, string, string][]> = {
     ["risk_per_trade_pct", "Max loss per trade (% of capital)", "number"],
     ["max_daily_loss_pct", "Daily loss limit (% of capital, realised)", "number"],
     ["max_trades_per_day", "Max trades per day (all strategies)", "number"],
+    ["max_lots_per_trade", "Max lots per trade (1 or 2; never more than 2, empty = 2)", "number"],
     ["max_consecutive_losses", "Max losses in a row (today)", "number"],
     ["max_capital_per_trade_pct", "Max capital per trade (%)", "number"],
   ],
@@ -17,8 +18,16 @@ const FIELDS: Record<string, [string, string, string][]> = {
     ["entry_end", "Entry cutoff (IST): no new trades after", "time"],
     ["flat_by", "Flat by (IST)", "time"],
     ["expiry_day_flat_by", "Expiry-day flat by (IST)", "time"],
+    ["expiry_day_last_entry", "Expiry day: buy the next expiry from (IST; 09:15 = never the expiring contract)", "time"],
   ],
-  exit: [["max_premium_loss_pct", "Premium stop (% below entry)", "number"]],
+  exit: [
+    ["max_premium_loss_pct", "Premium stop (% below entry)", "number"],
+    ["protect_enabled", "Profit protection: raise the premium stop as a trade gains", "checkbox"],
+    ["protect_reduce_at_r", "  at this gain (x the initial premium risk R; 0 = off) ...", "number"],
+    ["protect_reduce_stop_r", "  ... move the stop to entry + this x R (-0.5 = half the risk)", "number"],
+    ["protect_breakeven_at_r", "  at this gain (x R; 0 = off) move the stop to break-even (charges included)", "number"],
+    ["protect_peak", "  gain measured on the 1-minute high or close (high / close)", "text"],
+  ],
 };
 
 // The fields of `now` that differ from `was`: Save sends only what was edited, so a strategy's untouched settings

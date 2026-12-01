@@ -28,7 +28,7 @@ logging.getLogger().addHandler(_fh)
 log = logging.getLogger("backend")
 
 from app import lorentzian, research, skills  # noqa: E402
-from app.engine import EngineError, engine  # noqa: E402
+from app.engine import EngineError, engine, protect_cfg  # noqa: E402
 from app.sp import smart  # noqa: E402
 from app.strategies import INDICES, STOP_METHODS, STRATEGIES, ZERO_OK, strategy_cfg  # noqa: E402
 
@@ -157,6 +157,7 @@ class Account(BaseModel):
     max_daily_loss_pct: Optional[float] = Field(None, gt=0, le=50)
     max_trades_per_day: Optional[int] = Field(None, ge=1, le=50)
     max_consecutive_losses: Optional[int] = Field(None, ge=1, le=50)
+    max_lots_per_trade: Optional[int] = Field(None, ge=1, le=2)      # in-budget's HARD_MAX_LOTS is 2
     max_capital_per_trade_pct: Optional[float] = Field(None, gt=0, le=100)
 
 
@@ -165,10 +166,26 @@ class Session(BaseModel):
     entry_end: Optional[str] = Field(None, pattern=HHMM)
     flat_by: Optional[str] = Field(None, pattern=HHMM)
     expiry_day_flat_by: Optional[str] = Field(None, pattern=HHMM)
+    # in-chain's choose_expiry: on the nearest's expiry day, the next expiry from this time (09:15 = never the
+    # expiring contract; 2026-12-01's 14:00 bought NIFTY options that expired the same afternoon)
+    expiry_day_last_entry: Optional[str] = Field(None, pattern=HHMM)
 
 
 class Exit(BaseModel):
     max_premium_loss_pct: Optional[float] = Field(None, gt=0, lt=100)
+    # profit protection on the premium (engine.PROTECT_DEFAULTS); a trigger of 0 turns that stage off
+    protect_enabled: Optional[bool] = None
+    protect_peak: Optional[str] = Field(None, pattern=r"^(high|close)$")
+    protect_reduce_at_r: Optional[float] = Field(None, ge=0, le=5)
+    protect_reduce_stop_r: Optional[float] = Field(None, ge=-1, le=0)
+    protect_breakeven_at_r: Optional[float] = Field(None, ge=0, le=5)
+
+    @field_validator("protect_reduce_at_r", "protect_breakeven_at_r")
+    @classmethod
+    def trigger(cls, v):
+        if v is not None and 0 < v < 0.25:
+            raise ValueError("a protection trigger is 0 (off) or at least 0.25 R")
+        return v
 
 
 class Paper(BaseModel):
@@ -194,7 +211,8 @@ class SettingsIn(BaseModel):
 
 
 def settings_view(cfg):
-    return {"account": cfg.get("account") or {}, "session": cfg.get("session") or {}, "exit": cfg.get("exit") or {},
+    return {"account": cfg.get("account") or {}, "session": cfg.get("session") or {},
+            "exit": {**(cfg.get("exit") or {}), **protect_cfg(cfg)},
             "paper": {"auto_execute": True, "demo_mode": False, "symbols": ["NIFTY", "SENSEX", "BANKNIFTY"],
                       **(cfg.get("paper") or {})},
             "strategies": {k: {"name": v["name"], **strategy_cfg(cfg, k)} for k, v in STRATEGIES.items()}}
