@@ -253,7 +253,7 @@ class SimulatedDayTest(unittest.TestCase):
         shutil.copy(os.path.join(ROOT, "trader", "config.json"), os.path.join(self.dir, "config.json"))
         self.eng = Engine(trader=self.dir)
         self.eng.day = DAY
-        self.cfg = smart.load_config(self.dir)
+        self.cfg = dict(smart.load_config(self.dir), exits={"mode": "fixed"})    # exit mode "atr": test_exit_engine
         self.eng.market["NIFTY"] = {"ltp": 25905.0}
         self.eng.master_rows = MASTER_ROWS
 

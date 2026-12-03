@@ -6,7 +6,8 @@ Every CYCLE_SEC seconds, on trading days:
                running and restart it with backoff if it dies, subscribe the indices and
                every open trade's option, read prices from the feed's tick store
                (REST quote fallback when a tick is stale), manage open paper trades
-               (premium/underlying stop and target, flat-by time).
+               (exit mode "atr": exits.py's ATR / ladder stop on the premium's closed 5-minute
+               candles; "fixed": premium/underlying stop and target; both: flat-by time).
   09:15-15:30  on every closed 5-minute bar, run both strategies on each index; record
                every new signal; trade it on paper only if the backend gate passes
                (entry cutoff 14:00 IST, limits, no conflicting position, fresh signal).
@@ -30,7 +31,7 @@ import threading
 import time
 from decimal import Decimal
 
-from app import config, lorentzian, paper, research, skills, timemachine
+from app import compare, config, exits, lorentzian, paper, research, skills, timemachine
 from app import strategies as strat
 from app.sp import FEED_SCRIPT, chain, exitplan, firstrun, risk, size, smart, tm
 from app.store import Store
@@ -244,6 +245,8 @@ class Engine:
         self.waited = set()                             # (day, symbol, what, bar) logged as late (once)
         self.next_probe, self.signal_base, self.paths_day, self.protect_min = 0.0, {}, None, {}   # signal_base: {trade: (entry, stop, spread)}
         self.background, self.news_day, self.next_alerts = skills.Background(), None, 0.0        # in-timemachine: the rolling window store, verdicts by day
+        self.against, self.atr_seen = {}, {}            # exit mode "atr": {trade: {bar: opposite}}, {trade: last run}
+        self.exit_cfg = {}                              # {trade: the exits.settings it entered with}
         self.status = {"phase": None, "phase_reason": None, "last_cycle_ist": None, "last_error": None,
                        "errors": 0, "started_at": None, "cycles": 0}
         self.angel = {"logged_in": False, "session_date": None, "last_ok_ist": None, "last_error": None}
@@ -338,6 +341,39 @@ class Engine:
             self.scan(now, cfg)
         if ph == "post_close" and self.paths_day != self.day:
             self.save_premium_paths()
+            self.save_shadows(cfg)
+
+    def save_shadows(self, cfg):
+        """Each of today's paper trades replayed under the OTHER exit mode (app/compare.py) on the feed's 1-minute
+        bars, into its shadow column: old and new exits compared on the same entries. An "atr" trade gets the
+        "fixed" rules (its plan's premium stop and target, index levels, protection, no-progress); any other one
+        the "atr" rules with the settings it entered with and the trend flags scan() kept (none after a restart:
+        no trend exit then). A trade the replay cannot do is logged and left without one."""
+        ch = smart.read_json(self.p["charges"], {}) or {}
+        start, end = (int(smart.parse_ist("%s %s" % (self.day, hm)).timestamp() * 1000) for hm in ("09:15", "15:30"))
+        for t in self.store.trades(self.day):
+            try:
+                meta = (self.store.signal(t["signal_id"]) or {}).get("meta") or {}
+                pick, tick = meta.get("pick") or {}, (t.get("instrument") or {}).get("tick_size") or 0.05
+                prem = [b[:5] for b in smart.read_bars(self.p["db"], t["token"], 1, start, end)]
+                if t.get("exit_mode") == "atr":
+                    idx = [b[:5] for b in smart.read_bars(self.p["db"], self.facts[t["symbol"]]["token"], 1, start, end)]
+                    out = compare.replay_fixed(t, meta["plan"], prem, idx, self.bars.get(t["symbol"]) or [], cfg, tick,
+                                               t["flat_by"], pick.get("spread_pct"), ch, abs(pick.get("delta") or 0.45))
+                else:
+                    out = compare.replay_atr(t, {"atr": t.get("atr_entry"), "close": t.get("atr_seed_close")}, prem,
+                                             self.against.get(t["id"]), dict(self.trade_exits(t, cfg), mode="atr"),
+                                             t["quantity"] // t["lots"], t.get("cost_per_lot") or 0.0, tick,
+                                             t["flat_by"], self.trade_exits(t, cfg).get("emergency_pct") or
+                                             (cfg.get("exit") or {}).get("max_premium_loss_pct", 30),
+                                             pick.get("spread_pct"), ch)
+            except (KeyError, TypeError, ValueError) as e:
+                log.warning("shadow %s: not replayed (%s: %s)", t["id"], type(e).__name__, e)
+                continue
+            self.store.set_shadow(t["id"], out)
+            log.info("SHADOW %s %s (%s): %s would have exited %s @ %.2f (%s), net %.2f against %.2f", t["id"],
+                     t["tradingsymbol"], t.get("exit_mode") or "fixed", out["mode"], out["exit_time"], out["exit_price"],
+                     out["exit_reason"], out["net_pnl"], t["net_pnl"] or 0)
 
     def save_premium_paths(self):
         """Each of today's paper trades' option premium, minute by minute from its entry to 15:30 (the feed's 1-minute
@@ -541,15 +577,24 @@ class Engine:
             opt = px.get(t["token"], (None,))[0]
             und = (self.market.get(t["symbol"]) or {}).get("ltp")
             self.store.mark(t["id"], opt, now.isoformat() if opt else None, und)
-            protected = self.protect(t, cfg, now)
-            trailed = self.trail(t, strat.strategy_cfg(cfg, t["strategy"]))
-            reason = paper.exit_reason(t, opt, und, hm)
-            if reason == "SL_UNDERLYING" and trailed:
-                reason = "TRAIL_STOP"
-            elif reason == "SL_PREMIUM" and protected:          # under the entry it is still a stop-loss
-                reason = "PROTECT" if t["stop_premium"] >= t["entry_price"] else "SL_PROTECT"
-            if not reason and paper.no_progress(t, self.bars.get(t["symbol"]), now):
-                reason = "NO_PROGRESS"
+            if t.get("exit_mode") == "atr":
+                # exits.py on the premium's closed candles; intra-candle only the emergency backstop and flat-by
+                x = self.trade_exits(t, cfg)
+                floor = exits.emergency_stop(t["entry_price"], x.get("emergency_pct") or
+                                             (cfg.get("exit") or {}).get("max_premium_loss_pct", 30),
+                                             (t.get("instrument") or {}).get("tick_size"))
+                reason = "SL_EMERGENCY" if x["emergency_on"] and opt is not None and opt <= floor else \
+                    paper.exit_reason(t, None, None, hm) or self.atr_exit(t, x, now)
+            else:
+                protected = self.protect(t, cfg, now)
+                trailed = self.trail(t, strat.strategy_cfg(cfg, t["strategy"]))
+                reason = paper.exit_reason(t, opt, und, hm)
+                if reason == "SL_UNDERLYING" and trailed:
+                    reason = "TRAIL_STOP"
+                elif reason == "SL_PREMIUM" and protected:          # under the entry it is still a stop-loss
+                    reason = "PROTECT" if t["stop_premium"] >= t["entry_price"] else "SL_PROTECT"
+                if not reason and paper.no_progress(t, self.bars.get(t["symbol"]), now):
+                    reason = "NO_PROGRESS"
             if not reason and hm >= "15:30":
                 reason = "TIME_EXIT"
             if not reason:
@@ -642,6 +687,87 @@ class Engine:
             unit = unit / (1 - Decimal(str(spread)) / 200)
         return float(smart.round_tick(unit, tick, "up"))
 
+    def trade_exits(self, t, cfg):
+        """The exits.settings the trade entered with (its signal's meta "exits"): a settings change made while it is
+        open cannot move its stop down. A trade from before that was recorded: the current settings."""
+        x = self.exit_cfg.get(t["id"])
+        if x is None:
+            x = ((self.store.signal(t["signal_id"]) or {}).get("meta") or {}).get("exits")
+            if x is None:
+                return exits.settings(cfg, t["strategy"])
+            self.exit_cfg[t["id"]] = x
+        return x
+
+    def atr_exit(self, t, x, now):
+        """Exit mode "atr": exits.run() on the trade's closed 5-minute premium candles after its entry candle, with
+        x = its strategy's exits.settings. Run once per newly closed candle, decided on the exchange clock as in
+        protect() (the local clock while the feed is stale), and again when scan() brings that candle's opposite
+        condition (self.against). Candles: the feed's 1-minute bars of the option on the 09:15 grid; getCandleData
+        when the feed is stale (FEED_STALE_MS) or misses a candle, asked again every BAR_RETRY_SEC while the newest
+        is not in. Stores the stop (stop_premium is the current final SL), its rule, the next candle's stop and the
+        highest premium since the entry. Returns the exit reason due, or None."""
+        entry_bar = last_closed_bar(datetime.datetime.fromisoformat(t["entry_time"]))
+        now_ms = int(now.timestamp() * 1000)
+        clock = smart.exchange_clock(self.p["db"])
+        live = clock is not None and now_ms - clock <= FEED_STALE_MS
+        ex_now = min(clock, now_ms) if live else now_ms
+        last = last_closed_bar(datetime.datetime.fromtimestamp(ex_now / 1000, smart.IST))
+        flags = self.against.get(t["id"]) or {}
+        key, seen = (last, tuple(sorted(flags.items()))), self.atr_seen.get(t["id"])   # new flag values: run again
+        if not last or last <= entry_bar or seen and (seen[0] == key or time.time() < seen[1]):
+            return seen[2] if seen else None
+        want = ["%02d:%02d" % divmod(m, 60) for m in range(hm_to_min(entry_bar) + 5, hm_to_min(last) + 5, 5)]
+        candles, source = [], "feed"
+        if live:
+            since = int(smart.parse_ist("%s %s" % (t["date"], want[0])).timestamp() * 1000)
+            candles = [{"start_ist": datetime.datetime.fromtimestamp(b[0] / 1000, smart.IST).strftime("%H:%M"),
+                        "high": b[2], "low": b[3], "close": b[4]}
+                       for b in smart.read_bars(self.p["db"], t["token"], 5, since, ex_now)]
+        if [c["start_ist"] for c in candles] != want and self.client is not None:
+            try:
+                days, partial = smart.candles(self.client, self.p["cache"], t["segment"], t["token"], "FIVE_MINUTE",
+                                              now.date(), now.date(), now)
+            except Exception as e:                          # unreachable: the feed's candles meanwhile, asked again
+                days, partial = {}, "%s: %s" % (type(e).__name__, str(e)[:200])
+            if partial:
+                log.warning("%s %s premium candles: %s", t["id"], t["tradingsymbol"], partial)
+            rest = {str(r[0])[11:16]: {"start_ist": str(r[0])[11:16], "high": r[2], "low": r[3], "close": r[4]}
+                    for r in days.get(t["date"]) or [] if want[0] <= str(r[0])[11:16] <= last}
+            if rest:                                        # the exchange's candles first, the feed's fill the rest
+                candles = sorted({**{c["start_ist"]: c for c in candles}, **rest}.values(), key=lambda c: c["start_ist"])
+                source = "candles" if len(rest) == len(candles) else "feed and candles"
+        r = exits.run(t["entry_price"], {"atr": t.get("atr_entry"), "close": t.get("atr_seed_close")}, candles,
+                      [flags.get(c["start_ist"], False) for c in candles], x, t["quantity"] // t["lots"],
+                      t.get("cost_per_lot") or 0.0, (t.get("instrument") or {}).get("tick_size") or 0.05)
+        held = t["stop_premium"]
+        if r["stop"] < held - 1e-9:                         # fewer or other candles than a run before: never lower
+            log.warning("%s %s: this run's stop %.2f (%d candle(s) from the %s) is under the stored %.2f: kept",
+                        t["id"], t["tradingsymbol"], r["stop"], len(candles), source, held)
+            nxt = (r["next_stop"], r["next_rule"]) if r["next_stop"] > held else (held, t.get("sl_rule"))
+            r.update(stop=held, rule=t.get("sl_rule"), next_stop=nxt[0], next_rule=nxt[1],
+                     hi=max(r["hi"], t.get("hi_since") or 0))
+            if not r["exit"] and candles and candles[-1]["close"] < held:
+                c = candles[-1]
+                r["exit"] = {"i": len(candles) - 1, "start_ist": c["start_ist"], "reason": r["rule"], "stop": held,
+                             "close": c["close"]}
+        names = ("stop_premium", "sl_rule", "next_stop", "next_rule", "hi_since")
+        state = (r["stop"], r["rule"], r["next_stop"], r["next_rule"], r["hi"])
+        if state != tuple(t.get(k) for k in names):
+            if (r["stop"], r["rule"]) != (t["stop_premium"], t.get("sl_rule")):
+                log.info("SL %s %s: premium stop %.2f -> %.2f (%s), next %.2f (%s), high %.2f, ATR %s, %d candle(s) "
+                         "from the %s", t["id"], t["tradingsymbol"], t["stop_premium"], r["stop"], r["rule"],
+                         r["next_stop"], r["next_rule"], r["hi"], r["atr"], len(candles), source)
+            self.store.set_exit_state(t["id"], *state)
+            t.update(zip(names, state))
+        ex, done = r["exit"], candles[-1]["start_ist"] if candles else None
+        if ex:
+            log.info("%s due for %s %s: the %s candle closed at %.2f (stop %.2f)%s", ex["reason"], t["id"],
+                     t["tradingsymbol"], ex["start_ist"], ex["close"], ex["stop"],
+                     "" if ex["start_ist"] == done else ", seen late: the %s candle has closed since" % done)
+        self.atr_seen[t["id"]] = ((done, key[1]), 0 if done == last else time.time() + BAR_RETRY_SEC,
+                                  ex and ex["reason"])
+        return ex and ex["reason"]
+
     def close(self, t, price, reason, now):
         # a real sell gets the bid: the LTP less half the spread the pick measured (the feed carries no bid)
         price = paper.estimated_bid(price, self.base(t)[2], (t.get("instrument") or {}).get("tick_size"))
@@ -710,6 +836,16 @@ class Engine:
             for sig in strat.evaluate(cfg, s, self.day, prev, bars, range_end, oi=oi, lc=None if lc_wait else lc):
                 if not self.store.has_signal(sig["id"]):
                     self.process(sig, cfg)
+            # the trend exit's opposite condition: open "atr" trades, and today's "fixed" ones for their after-close
+            # "atr" replay (save_shadows), which runs past their own exit
+            # a strategy whose inputs are not in yet keeps its flags from before (all False would hide a due exit)
+            ready = {"LORENTZIAN": lc is not None and not lc_wait, "EMA_PULLBACK": prev is not None,
+                     "EMA_ORB": prev is not None, "OI_PCR": oi is not None}
+            for t in self.store.trades(self.day):
+                if t["symbol"] == s and (t["status"] == "OPEN" or t.get("exit_mode") != "atr") and \
+                        ready.get(t["strategy"], True):
+                    self.against[t["id"]] = strat.against_flags(t["strategy"], t["direction"], cfg, s, self.day, prev,
+                                                                bars, range_end, oi=oi, lc=None if lc_wait else lc)
             if lc and not lc_wait:
                 self.lc_exits(s, lc, smart.now_ist(), cfg)
             if prev is None or lc_wait:                     # EMA_PULLBACK waits for the previous day's bars
@@ -975,11 +1111,12 @@ class Engine:
     def lc_exits(self, sym, recs, now, cfg):
         """The indicator's own exit for an open LORENTZIAN trade on sym: the first closed bar after its signal bar
         with the fixed 4-bar (or dynamic kernel) exit, or the signal flipping (exit_on_flip). The premium and index
-        stops, the target and flat-by keep running in monitor() as for every trade."""
+        stops, the target and flat-by keep running in monitor() as for every trade. Not for exit mode "atr" (its
+        trend exit is the indicator's opposite condition, in atr_exit)."""
         s = strat.strategy_cfg(cfg, "LORENTZIAN")
         at = {(r["date"], r["start_ist"]): i for i, r in enumerate(recs)}
         for t in self.store.open_trades():
-            if t["strategy"] != "LORENTZIAN" or t["symbol"] != sym:
+            if t["strategy"] != "LORENTZIAN" or t["symbol"] != sym or t.get("exit_mode") == "atr":
                 continue
             part = t["signal_id"].split(":")                 # date:LORENTZIAN:SYMBOL:HH:MM:direction
             i = at.get((part[0], ":".join(part[3:5])))
@@ -1096,8 +1233,11 @@ class Engine:
             streak += 1
         mine = sorted((t for t in self.store.trades(today) if t["strategy"] == sig["strategy"]),
                       key=lambda t: t["entry_time"])
+        here = [t for t in closed if t["strategy"] == sig["strategy"] and t["symbol"] == sig["symbol"]]
         ctx = {"open_trades": self.store.open_trades(), "trades_today": self.store.count_trades(today),
                "strategy_first_exit": mine[0]["exit_reason"] if mine else None,
+               "strategy_first_net": mine[0]["net_pnl"] if mine else None,
+               "last_exit": here[-1]["exit_time"][11:19] if here else None,
                "strategy_trades_today": self.store.count_trades(today, sig["strategy"]),
                "realized_today": sum(t["net_pnl"] or 0 for t in closed), "losses_in_a_row": streak,
                "underlying_ltp": (self.market.get(sig["symbol"]) or {}).get("ltp"),
@@ -1146,6 +1286,27 @@ class Engine:
             smart.subscribe(self.trader, "in-chain:" + sym, [])  # the pick's chain tokens: kept until in-risk ran
             smart.subscribe(self.trader, "engine:pending", [])   # an opened trade is in the engine's own list now
 
+    def entry_seed(self, inst, fill, n, now):
+        """exits.run's seed for an option bought at `fill`: {"atr": ATR(n) of its 5-minute candles from the previous
+        trading day's 09:15 to the entry candle (the last one closed by the fill: 10:05:03 -> 10:00), "close": that
+        candle's close}, from one getCandleData call. atr None when the call fails or brings no candle (the initial
+        stop is then the max-risk cap); never raises."""
+        bar, day = last_closed_bar(fill), fill.date()
+        try:
+            prev = smart.previous_trading_day(day, smart.read_json(self.p["calendar"], {}) or {})
+            days, partial = smart.candles(self.client, self.p["cache"], inst["segment"], str(inst["token"]),
+                                          "FIVE_MINUTE", prev, day, now) if self.client is not None else \
+                ({}, "no broker session")
+        except Exception as e:                              # a failed fetch never fails the entry
+            days, partial = {}, "%s: %s" % (type(e).__name__, str(e)[:200])
+        cs = [{"start_ist": str(r[0])[11:16], "high": r[2], "low": r[3], "close": r[4]}
+              for d, rows in days.items() for r in rows if (d, str(r[0])[11:16]) <= (day.isoformat(), bar)]
+        seed = {"atr": exits.atr(cs, int(n)), "close": cs[-1]["close"] if cs else None}
+        if not cs or partial or cs[-1]["start_ist"] != bar:
+            log.warning("%s ATR seed: %d candle(s), the last %s, entry candle %s%s", inst.get("tradingsymbol"),
+                        len(cs), cs[-1]["start_ist"] if cs else "none", bar, "; " + partial if partial else "")
+        return seed
+
     def _reject(self, sig, reason, meta=None):
         self.store.set_signal(sig["id"], "REJECTED", reason[:600], meta=meta)
         log.info("REJECTED %s: %s", sig["id"], reason)
@@ -1167,16 +1328,26 @@ class Engine:
         meta.update(tradingsymbol=inst.get("tradingsymbol"),
                     pick={k: pick.get(k) for k in ("premium", "bid", "ask", "spread_pct", "delta", "volume", "oi",
                                                    "greeks_source", "one_lot_cost_inr")})
+        x, tick = exits.settings(cfg, sig["strategy"]), inst.get("tick_size") or 0.05
+        x = dict(x, emergency_pct=float((cfg.get("exit") or {}).get("max_premium_loss_pct", 30)))
+        meta["exits"] = x                                   # the trade keeps these (trade_exits)
+        own =((cfg.get("exits") or {}).get("lot_size") or {}).get(sym)
+        if x["mode"] == "atr" and own and int(own) != int(inst["lot_size"]):
+            return self._reject(sig, "config lot size %s for %s differs from Angel's %s: fix Settings" % (
+                own, sym, inst["lot_size"]), meta)
+        seed = self.entry_seed(inst, smart.parse_ist(pick["as_of_ist"]), x["atr_len"], now)   # both modes: recorded
 
         # in-exit: the plan (premium stop and target, flat-by, no-progress), from the engine's own entry.json
         try:
             plan = self.exit_plan(sig, s, entry, cfg, now)
         except smart.SmartError as e:
             return self._reject(sig, "in-exit refused: %s" % e, meta)
-        pstop, ptarget = plan["premium_stop"], plan["target_premium"]
+        pstop, ptarget, rule = plan["premium_stop"], plan["target_premium"], None
         meta["plan"] = {k: plan.get(k) for k in ("premium_stop", "target_premium", "underlying_stop",
                                                  "target_underlying", "flat_by", "no_progress_bars", "r_value_inr",
                                                  "in_exit_underlying_stop", "in_exit_check")}
+        if x["mode"] == "atr":                              # exits.py's initial stop, no target; sized on it below
+            (pstop, rule), ptarget = exits.initial_stop(entry, seed["atr"], x, tick), None
 
         # in-budget: lots from the max loss, charges included
         ch = smart.read_json(self.p["charges"], {}) or {}
@@ -1235,12 +1406,25 @@ class Engine:
              "entry_time": smart.parse_ist(pick["as_of_ist"]).isoformat(),     # when the ask was quoted: the fill
              "entry_underlying": sig["entry_underlying"], "stop_premium": pstop, "target_premium": ptarget,
              "stop_underlying": sig["stop_underlying"], "target_underlying": sig["target_underlying"],
-             "flat_by": flat, "status": "OPEN", "no_progress_bars": plan.get("no_progress_bars")}
+             "flat_by": flat, "status": "OPEN", "no_progress_bars": plan.get("no_progress_bars"),
+             "exit_mode": x["mode"], "initial_stop": pstop, "initial_rule": rule, "atr_entry": seed["atr"],
+             "atr_seed_close": seed["close"], "sl_rule": rule, "next_stop": pstop if rule else None, "next_rule": rule,
+             "hi_since": entry if rule else None}
+        # Rs a lot that "at cost" adds to the entry: the setting, else break-even's round-trip charges and half spread
+        # (base() as it reads once the signal's meta is stored: set only now, when nothing can reject the trade)
+        self.signal_base[tid] = (sig["entry_underlying"], sig["stop_underlying"], pick.get("spread_pct"),
+                                 plan["premium_stop"])
+        self.exit_cfg[tid] = x
+        t["cost_per_lot"] = float(x["cost_buffer_inr"]) if x["cost_buffer_inr"] is not None else \
+            round((self.breakeven(t, tick) - entry) * lot, 2)
         self.store.open_trade(t, sig["id"])
         self.store.set_signal(sig["id"], "EXECUTED", None, t["id"], meta)
-        log.info("PAPER ENTRY %s %s %s %s x%d @ %.2f SL %.2f TGT %.2f (underlying SL %.2f TGT %.2f)", t["id"],
-                 t["strategy"], t["tradingsymbol"], side, t["quantity"], entry, pstop, ptarget,
-                 t["stop_underlying"], t["target_underlying"])
+        log.info("PAPER ENTRY %s %s %s %s x%d @ %.2f SL %.2f %s (underlying SL %.2f TGT %.2f); exit mode %s: ATR %s, "
+                 "initial stop %.2f (%s), cost Rs %.2f a lot", t["id"], t["strategy"], t["tradingsymbol"], side,
+                 t["quantity"], entry, pstop, "no target" if ptarget is None else "TGT %.2f" % ptarget,
+                 t["stop_underlying"], t["target_underlying"], x["mode"],
+                 "none" if seed["atr"] is None else "%.2f" % seed["atr"], pstop, rule or "in-exit plan",
+                 t["cost_per_lot"])
         self.emit("trade_opened", self.store.trade(t["id"]))
         self.update_subscriptions(cfg)
 
@@ -1452,10 +1636,17 @@ class Engine:
         opens = []
         for t in self.store.open_trades():
             ltp = paper.valid_price(t.get("ltp"))
+            lot = t["quantity"] // t["lots"]
             if ltp is not None:
                 g, c, n = paper.pnl(t["entry_price"], ltp, t["order_qtys"], t["segment"], ch)
                 t.update(unrealized_gross=round(g, 2), unrealized_net=round(n, 2), est_charges=round(c, 2))
+            t.update(lot_size=lot, profit_per_lot=None if ltp is None else round((ltp - t["entry_price"]) * lot, 2),
+                     locked_per_lot=round((t["stop_premium"] - t["entry_price"]) * lot, 2),
+                     sl_label=exits.label(t.get("sl_rule")))
             opens.append(t)
+        closed = self.store.trades(today, "CLOSED", 200)
+        for t in closed:
+            t["exit_label"] = exits.label(t["exit_reason"])
         keys = list(strat.STRATEGIES)
         sess, pap = cfg.get("session") or {}, cfg.get("paper") or {}
         fs = self.feed.status()
@@ -1479,7 +1670,7 @@ class Engine:
             "strategies": [{"key": k, "name": strat.STRATEGIES[k]["name"], **strat.strategy_cfg(cfg, k)} for k in keys],
             "signals": self.store.signals(today, 200),
             "open_trades": opens,
-            "closed_trades": self.store.trades(today, "CLOSED", 200),
+            "closed_trades": closed,
             "stats_today": self.store.stats(today, keys),
             "stats_all_time": self.store.stats(None, keys),
             "unrealized_net": round(sum(t.get("unrealized_net") or 0 for t in opens), 2),

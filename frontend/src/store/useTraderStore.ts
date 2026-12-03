@@ -100,7 +100,7 @@ export interface Trade {
   entry_time: string;
   entry_underlying: number;
   stop_premium: number;
-  target_premium: number;
+  target_premium: number | null; // null: exit mode atr has no fixed target
   stop_underlying: number;
   target_underlying: number;
   flat_by: string;
@@ -116,6 +116,22 @@ export interface Trade {
   net_pnl: number | null;
   unrealized_net?: number;
   unrealized_gross?: number;
+  // exit mode "atr" (backend exits.py): absent on older trades
+  exit_mode?: "atr" | "fixed" | null;
+  initial_stop?: number | null;
+  initial_rule?: string | null;
+  atr_entry?: number | null;
+  sl_rule?: string | null;
+  next_stop?: number | null; // the SL from the next closed candle
+  next_rule?: string | null;
+  hi_since?: number | null;
+  cost_per_lot?: number | null;
+  shadow?: { mode: string; exit_time: string | null; exit_price: number | null; exit_reason: string | null; net_pnl: number | null } | null;
+  lot_size?: number; // open trades
+  profit_per_lot?: number | null; // Rs
+  locked_per_lot?: number | null; // Rs; negative = still at risk
+  sl_label?: string | null;
+  exit_label?: string | null; // closed trades
 }
 
 export interface Snapshot {

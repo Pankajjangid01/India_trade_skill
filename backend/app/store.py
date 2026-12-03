@@ -24,7 +24,8 @@ CREATE TABLE IF NOT EXISTS trades (
   stop_premium REAL, target_premium REAL, stop_underlying REAL, target_underlying REAL, flat_by TEXT,
   status TEXT NOT NULL, ltp REAL, ltp_time TEXT, underlying_ltp REAL,
   exit_price REAL, exit_time TEXT, exit_reason TEXT, gross_pnl REAL, charges REAL, net_pnl REAL,
-  no_progress_bars INTEGER);
+  no_progress_bars INTEGER, exit_mode TEXT, initial_stop REAL, initial_rule TEXT, atr_entry REAL, atr_seed_close REAL,
+  sl_rule TEXT, next_stop REAL, next_rule TEXT, hi_since REAL, cost_per_lot REAL, shadow TEXT);
 CREATE INDEX IF NOT EXISTS trades_date ON trades(date);
 CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT);
 """
@@ -32,7 +33,12 @@ CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT);
 TRADE_FIELDS = ("id", "signal_id", "date", "strategy", "symbol", "direction", "tradingsymbol", "token", "segment",
                 "instrument", "lots", "quantity", "order_qtys", "entry_price", "entry_time", "entry_underlying",
                 "stop_premium", "target_premium", "stop_underlying", "target_underlying", "flat_by", "status",
-                "no_progress_bars")
+                "no_progress_bars", "exit_mode", "initial_stop", "initial_rule", "atr_entry", "atr_seed_close", "sl_rule",
+                "next_stop", "next_rule", "hi_since", "cost_per_lot")
+# columns added after the first release: a database made before them gains them (its rows keep NULL there)
+ADDED = (("no_progress_bars", "INTEGER"), ("exit_mode", "TEXT"), ("initial_stop", "REAL"), ("initial_rule", "TEXT"),
+         ("atr_entry", "REAL"), ("atr_seed_close", "REAL"), ("sl_rule", "TEXT"), ("next_stop", "REAL"),
+         ("next_rule", "TEXT"), ("hi_since", "REAL"), ("cost_per_lot", "REAL"), ("shadow", "TEXT"))
 EXECUTABLE = ("EXECUTED", "EXECUTABLE")
 
 
@@ -44,9 +50,10 @@ class Store:
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript(SCHEMA)
         cols = {r[1] for r in self.db.execute("PRAGMA table_info(trades)")}
-        if "no_progress_bars" not in cols:                 # a database from before in-exit's no-progress exit
-            with self.db:
-                self.db.execute("ALTER TABLE trades ADD COLUMN no_progress_bars INTEGER")
+        with self.db:
+            for name, kind in ADDED:
+                if name not in cols:
+                    self.db.execute("ALTER TABLE trades ADD COLUMN %s %s" % (name, kind))
 
     def _rows(self, sql, args=()):
         with self.lock:
@@ -55,7 +62,7 @@ class Store:
     @staticmethod
     def _dict(r):
         d = dict(r)
-        for k in ("meta", "instrument", "order_qtys"):
+        for k in ("meta", "instrument", "order_qtys", "shadow"):
             if d.get(k):
                 d[k] = json.loads(d[k])
         return d
@@ -134,6 +141,19 @@ class Store:
         """Profit protection's raised premium stop (the signal's plan keeps the initial one)."""
         with self.lock, self.db:
             self.db.execute("UPDATE trades SET stop_premium = ? WHERE id = ? AND status = 'OPEN'", (stop_premium, tid))
+
+    def set_exit_state(self, tid, stop_premium, sl_rule, next_stop, next_rule, hi_since):
+        """Exit mode "atr": the current final premium stop with the rule that set it, the stop the next closed
+        candle starts from and its rule, and the highest premium since the entry (exits.run)."""
+        with self.lock, self.db:
+            self.db.execute("UPDATE trades SET stop_premium = ?, sl_rule = ?, next_stop = ?, next_rule = ?, hi_since = ? "
+                            "WHERE id = ? AND status = 'OPEN'", (stop_premium, sl_rule, next_stop, next_rule, hi_since,
+                                                                 tid))
+
+    def set_shadow(self, tid, shadow):
+        """What the other exit mode would have done on this trade (engine.save_shadows, after the close)."""
+        with self.lock, self.db:
+            self.db.execute("UPDATE trades SET shadow = ? WHERE id = ?", (json.dumps(shadow), tid))
 
     def close_trade(self, tid, price, when, reason, gross, charges, net):
         """True only for the call that actually closed it."""

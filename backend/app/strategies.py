@@ -532,3 +532,66 @@ def evaluate(cfg, symbol, date, prev_bars, bars, range_end="09:30", oi=None, lc=
     if s["enabled"] and lc is not None and symbol in oi_symbols(s):
         out += lorentzian_signals(symbol, date, lc, s)
     return out
+
+
+# ---------------------------------------------------------------- the opposite condition (exits.run's TREND_EXIT)
+
+def against_flags(strategy, direction, cfg, symbol, date, prev_bars, bars, range_end="09:30", oi=None, lc=None):
+    """{start_ist: bool} for each of today's CLOSED index bars: True when `strategy`'s opposite condition holds at
+    that bar's close for an open trade in `direction` ("bullish" = a CE bought, "bearish" = a PE bought, mirrored).
+    Missing data at a bar -> False (never exit on data that is not there). The inputs are evaluate()'s.
+      ORB           the bar closes back inside the opening range: close <= its high (bearish: close >= its low).
+                    Bars before range_end, and every bar while the range is incomplete: False.
+      EMA_PULLBACK and EMA_ORB  the strategy's own trend rule of the other side (ema_pullback_signals: its own
+                    fast/slow, seeded with prev_bars, from the bar where it starts looking): EMA fast < EMA slow
+                    and EMA slow under its value 3 bars back (bearish: fast > slow and slow above it).
+                    prev_bars None: False.
+      OI_PCR        the bar's record has a PCR under pcr_bear and under the previous record's (bearish: above
+                    pcr_bull and above it). No record for the bar, none before it, or a PCR missing: False.
+      LORENTZIAN    LC_RVOL_Pro.pine's trend SELL (bearCount): prediction < 0 and the kernel falling, kernel_dir
+                    "bearish" = yhat1[1] > yhat1 at full precision (the previous bar may be yesterday's last)
+                    (bearish: prediction > 0 and kernel_dir "bullish"). As the Pine's isBearishK: with
+                    kernel_smoothing the smoothed line instead (kernel2 <= kernel; bullish kernel2 >= kernel), with
+                    use_kernel_filter off no kernel condition. Today's records only; no prediction or kernel: False.
+    Unknown strategy: {}."""
+    if strategy not in STRATEGIES:
+        return {}
+    bars, up, s = clean_bars(bars), direction == "bullish", strategy_cfg(cfg, strategy)
+    out = {b["start_ist"]: False for b in bars}
+    if strategy == "ORB":
+        rng = opening_range(bars, range_end)
+        if rng and rng["complete"]:
+            for b in bars:
+                if b["start_ist"] >= range_end:
+                    out[b["start_ist"]] = b["close"] <= rng["high"] if up else b["close"] >= rng["low"]
+    elif strategy in ("EMA_PULLBACK", "EMA_ORB"):
+        if prev_bars is not None:
+            prev = clean_bars(prev_bars)
+            allb = prev + bars
+            closes = [b["close"] for b in allb]
+            f, sl = ema(closes, int(s["fast"])), ema(closes, int(s["slow"]))
+            for i in range(max(len(prev), int(s["slow"]) + int(s["pullback_bars"])), len(allb)):
+                out[allb[i]["start_ist"]] = (f[i] < sl[i] and sl[i] < sl[i - 3]) if up else \
+                    (f[i] > sl[i] and sl[i] > sl[i - 3])
+    elif strategy == "OI_PCR":
+        if oi is not None:
+            keys = sorted(k for k in oi if k)
+            for b in bars:
+                rec, before = oi.get(b["start_ist"]), [k for k in keys if k < b["start_ist"]]
+                if rec is None or not before:
+                    continue
+                pcr, last = rec.get("pcr"), oi[before[-1]].get("pcr")
+                if pcr is None or last is None:
+                    continue
+                out[b["start_ist"]] = pcr < float(s["pcr_bear"]) and pcr < last if up else \
+                    pcr > float(s["pcr_bull"]) and pcr > last
+    elif strategy == "LORENTZIAN" and lc is not None:
+        use, smooth = bool(s["use_kernel_filter"]), bool(s["kernel_smoothing"])
+        for r in lc:
+            if r["date"] == date:
+                p, k1, k2 = r.get("prediction"), r.get("kernel"), r.get("kernel2")   # NaN compares False either way
+                kernel = True if not use else \
+                    k1 is not None and k2 is not None and (k2 <= k1 if up else k2 >= k1) if smooth else \
+                    r.get("kernel_dir") == ("bearish" if up else "bullish")
+                out[r["start_ist"]] = p is not None and (p < 0 if up else p > 0) and kernel
+    return out

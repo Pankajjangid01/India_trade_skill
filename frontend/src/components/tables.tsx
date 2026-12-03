@@ -84,8 +84,8 @@ export const TradesTable = ({ rows, open = false, empty }: { rows: Trade[]; open
   };
   if (rows.length === 0) return <Empty>{empty}</Empty>;
   const heads = open
-    ? ["Trade", "Strategy", "Option", "Qty", "Entry", "LTP", "SL / TGT (premium)", "SL / TGT (index)", "Index LTP", "Unrealised (net)", "Flat by", ""]
-    : ["Trade", "Strategy", "Option", "Qty", "Entry", "Exit", "Reason", "Gross", "Charges", "Net P&L", "In / Out"];
+    ? ["Trade", "Strategy", "Option", "Qty", "Entry", "LTP", "SL / TGT (premium)", "Per lot: profit / locked", "SL / TGT (index)", "Index LTP", "Unrealised (net)", "Flat by", ""]
+    : ["Trade", "Strategy", "Option", "Qty", "Entry", "Exit", "Reason", "Gross", "Charges", "Net P&L", "Other exit mode (net)", "In / Out"];
   return (
     <div className="overflow-x-auto">
       {err && <p className="text-sm text-red-600 mb-2">{err}</p>}
@@ -97,7 +97,9 @@ export const TradesTable = ({ rows, open = false, empty }: { rows: Trade[]; open
           {rows.map((t) => (
             <tr key={t.id} className="border-b border-slate-50">
               <td className={`${td} font-medium`}>{t.id}</td>
-              <td className={td}><StrategyBadge k={t.strategy} /></td>
+              <td className={td}>
+                <StrategyBadge k={t.strategy} /> {t.exit_mode && <span className="text-[10px] text-slate-400">exit {t.exit_mode}</span>}
+              </td>
               <td className={td}>
                 {t.tradingsymbol} <span className="text-xs text-slate-400">{t.direction === "bullish" ? "CE" : "PE"}</span>
               </td>
@@ -106,7 +108,16 @@ export const TradesTable = ({ rows, open = false, empty }: { rows: Trade[]; open
               {open ? (
                 <>
                   <td className={`${td} font-medium`}>{num(t.ltp)} <span className="text-[10px] text-slate-400">{timeIST(t.ltp_time)}</span></td>
-                  <td className={td}>{num(t.stop_premium)} / {num(t.target_premium)}</td>
+                  <td className={td} title={t.initial_stop == null ? undefined : `initial SL ${num(t.initial_stop)}${t.initial_rule ? ` (${t.initial_rule})` : ""}, ATR at entry ${num(t.atr_entry)}, high since entry ${num(t.hi_since)}`}>
+                    {num(t.stop_premium)} / {num(t.target_premium)}
+                    {t.sl_label && <div className="text-xs text-slate-500">{t.sl_label}</div>}
+                    {t.next_stop != null && t.next_stop > t.stop_premium && (
+                      <div className="text-xs text-green-700" title={t.next_rule || ""}>next SL {num(t.next_stop)} from the next candle</div>
+                    )}
+                  </td>
+                  <td className={td} title="locked: the profit a lot the current SL keeps; negative = still at risk">
+                    <span className={pnlClass(t.profit_per_lot)}>{inr(t.profit_per_lot, true)}</span> / <span className={pnlClass(t.locked_per_lot)}>{inr(t.locked_per_lot, true)}</span>
+                  </td>
                   <td className={td}>{num(t.stop_underlying)} / {num(t.target_underlying)}</td>
                   <td className={td}>{num(t.underlying_ltp)}</td>
                   <td className={`${td} font-bold ${pnlClass(t.unrealized_net)}`}>{inr(t.unrealized_net, true)}</td>
@@ -120,10 +131,13 @@ export const TradesTable = ({ rows, open = false, empty }: { rows: Trade[]; open
               ) : (
                 <>
                   <td className={td}>{num(t.exit_price)}</td>
-                  <td className={td}><Badge tone={t.exit_reason?.startsWith("TARGET") ? "green" : t.exit_reason?.startsWith("SL") ? "red" : "slate"}>{t.exit_reason}</Badge></td>
+                  <td className={td}><Badge tone={t.exit_reason?.startsWith("TARGET") ? "green" : t.exit_reason?.startsWith("SL") ? "red" : "slate"} title={t.exit_reason || ""}>{t.exit_label || t.exit_reason}</Badge></td>
                   <td className={`${td} ${pnlClass(t.gross_pnl)}`}>{inr(t.gross_pnl, true)}</td>
                   <td className={`${td} text-slate-500`}>{inr(t.charges)}</td>
                   <td className={`${td} font-bold ${pnlClass(t.net_pnl)}`}>{inr(t.net_pnl, true)}</td>
+                  <td className={`${td} text-xs`} title={t.shadow ? `${t.shadow.exit_reason || "—"} at ${num(t.shadow.exit_price)} ${t.shadow.exit_time ?? ""}` : undefined}>
+                    {t.shadow ? <>{t.shadow.mode} <span className={`font-medium ${pnlClass(t.shadow.net_pnl)}`}>{inr(t.shadow.net_pnl, true)}</span></> : <span className="text-slate-300">—</span>}
+                  </td>
                   <td className={`${td} text-xs text-slate-500`}>{timeIST(t.entry_time)} → {timeIST(t.exit_time)}</td>
                 </>
               )}

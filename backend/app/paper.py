@@ -8,6 +8,7 @@ round_trip on trader/charges.json, split at the exchange freeze limit).
 import datetime
 from decimal import Decimal
 
+from app import exits
 from app.sp import smart, size
 
 FRESH_SIGNAL_SEC = 150      # a signal is only traded if its bar closed this recently
@@ -15,8 +16,10 @@ FRESH_SIGNAL_SEC = 150      # a signal is only traded if its bar closed this rec
 
 def gate(sig, now, cfg, ctx):
     """(status, reason) before any broker call. ctx: open_trades, trades_today, strategy_trades_today,
-    realized_today, losses_in_a_row, underlying_ltp, auto_execute, strategy settings `s`, engine_started_ist
-    (ISO time the engine started: a stale signal says whether the engine was down or the bar data came in late)."""
+    strategy_first_exit and strategy_first_net (the exit reason and net P&L of the strategy's first trade today),
+    last_exit (HH:MM:SS of the strategy's last exit on this index today), realized_today, losses_in_a_row,
+    underlying_ltp, auto_execute, strategy settings `s`, engine_started_ist (ISO time the engine started: a stale
+    signal says whether the engine was down or the bar data came in late)."""
     sess, acct = cfg.get("session") or {}, cfg.get("account") or {}
     start, cutoff = sess.get("entry_start", "09:30"), sess.get("entry_end", "14:00")
     hm = now.strftime("%H:%M")
@@ -47,14 +50,20 @@ def gate(sig, now, cfg, ctx):
         return "REJECTED", "%s: %s already has an open %s %s trade (%s)" % (
             "duplicate" if t["direction"] == sig["direction"] else "conflict", sig["symbol"], t["strategy"],
             t["direction"], t["id"])
+    x, last = exits.settings(cfg, sig["strategy"]), ctx.get("last_exit")
+    if x["mode"] == "atr" and last and not exits.cooled(last, sig["bar_start_ist"], x["cooldown_bars"]):
+        return "REJECTED", "cooldown: %s on %s exited at %s, %d bars" % (sig["strategy"], sig["symbol"], last,
+                                                                         int(x["cooldown_bars"]))
     capital = float(acct.get("capital_inr") or 0)
     max_trades, s = int(acct.get("max_trades_per_day", 3)), ctx["s"]
     if ctx["trades_today"] >= max_trades:
         return "REJECTED", "max trades per day reached (%d)" % max_trades
     if ctx["strategy_trades_today"] >= int(s.get("max_trades_per_day", max_trades)):
         return "REJECTED", "%s max trades per day reached (%d)" % (sig["strategy"], int(s["max_trades_per_day"]))
-    first = ctx.get("strategy_first_exit")
-    if s.get("stop_after_first_sl") and first and str(first).startswith("SL"):
+    first, net = ctx.get("strategy_first_exit"), ctx.get("strategy_first_net")
+    # exit mode "atr": an SL_* exit that netted >= 0 (a ladder or ATR trail stop above the entry) is not a hit stop
+    if s.get("stop_after_first_sl") and first and str(first).startswith("SL") and \
+            (net is None or net < 0 or x["mode"] != "atr"):
         return "REJECTED", "%s's first trade today hit its stop (%s): no more %s trades today" % (
             sig["strategy"], first, sig["strategy"])
     max_loss = capital * float(acct.get("max_daily_loss_pct", 2.0)) / 100

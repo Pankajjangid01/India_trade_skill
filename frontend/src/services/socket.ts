@@ -32,7 +32,7 @@ export function connectSocket() {
     s.notify("fill", `Paper entry ${t.id}`, `${t.strategy} ${t.tradingsymbol} x${t.quantity} @ ${t.entry_price}`),
   );
   socket.on("trade_closed", (t) =>
-    s.notify("exit", `Paper exit ${t.id}`, `${t.exit_reason} @ ${t.exit_price}, net ₹${t.net_pnl}`),
+    s.notify("exit", `Paper exit ${t.id}`, `${t.exit_label || t.exit_reason} @ ${t.exit_price}, net ₹${t.net_pnl}`),
   );
   return socket;
 }

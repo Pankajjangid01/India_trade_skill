@@ -30,7 +30,7 @@ class PipelineBase(unittest.TestCase):
         self.eng.day = DAY
         self.eng.market["NIFTY"] = {"ltp": 25905.0}
         self.eng.master_rows = MASTER_ROWS
-        self.cfg = smart.load_config(self.dir)
+        self.cfg = dict(smart.load_config(self.dir), exits={"mode": "fixed"})    # exit mode "atr": test_exit_engine
 
     def tearDown(self):
         self.eng.store.db.close()

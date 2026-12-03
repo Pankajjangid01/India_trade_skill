@@ -14,7 +14,7 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.concurrency import run_in_threadpool
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app import config
 
@@ -27,7 +27,7 @@ _fh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(messag
 logging.getLogger().addHandler(_fh)
 log = logging.getLogger("backend")
 
-from app import lorentzian, research, skills  # noqa: E402
+from app import exits, lorentzian, research, skills  # noqa: E402
 from app.engine import EngineError, engine, protect_cfg  # noqa: E402
 from app.sp import smart  # noqa: E402
 from app.strategies import INDICES, STOP_METHODS, STRATEGIES, ZERO_OK, strategy_cfg  # noqa: E402
@@ -188,6 +188,72 @@ class Exit(BaseModel):
         return v
 
 
+class ExitFields(BaseModel):
+    """exits.DEFAULTS, each optional: a field sent as null removes that override (back to the shared or default)."""
+    model_config = ConfigDict(extra="forbid")
+    mode: Optional[str] = None
+    atr_len: Optional[int] = Field(None, ge=2, le=100)
+    init_stop_mult: Optional[float] = Field(None, ge=0.5, le=10)
+    trail_mult: Optional[float] = Field(None, ge=0.5, le=10)
+    min_hold: Optional[int] = Field(None, ge=1, le=50)
+    confirm_bars: Optional[int] = Field(None, ge=1, le=20)
+    cooldown_bars: Optional[int] = Field(None, ge=0, le=50)
+    trend_exit_on: Optional[bool] = None
+    max_risk_on: Optional[bool] = None
+    max_risk_pct: Optional[float] = Field(None, ge=1, le=90)
+    breakeven_on: Optional[bool] = None
+    breakeven_at_r: Optional[float] = Field(None, ge=0.25, le=10)
+    ladder_on: Optional[bool] = None
+    ladder: Optional[List[List[float]]] = None       # [[profit_inr, lock_inr], ...] a lot
+    ladder_every: Optional[float] = Field(None, ge=0)
+    ladder_add: Optional[float] = Field(None, ge=0)
+    cost_buffer_inr: Optional[float] = Field(None, ge=0, le=100000)   # null: auto (charges and half the spread)
+    emergency_on: Optional[bool] = None
+
+    @field_validator("mode")
+    @classmethod
+    def known_mode(cls, v):
+        if v is not None and v not in exits.MODES:
+            raise ValueError("mode must be one of %s" % ", ".join(exits.MODES))
+        return v
+
+    @field_validator("ladder")
+    @classmethod
+    def ladder_rows(cls, v):
+        if v is None:
+            return v
+        if not 1 <= len(v) <= 12 or any(len(r) != 2 for r in v):
+            raise ValueError("ladder is 1 to 12 rows of [profit_inr, lock_inr]")
+        at, keep = [r[0] for r in v], [r[1] for r in v]
+        if at[0] <= 0 or any(b <= a for a, b in zip(at, at[1:])):
+            raise ValueError("ladder profits must be above 0 and strictly ascending")
+        if any(not 0 <= k < a for a, k in v):
+            raise ValueError("each ladder lock must be at least 0 and below its profit")
+        if any(b < a for a, b in zip(keep, keep[1:])):
+            raise ValueError("ladder locks must never decrease")
+        return v
+
+
+class Exits(ExitFields):
+    per_strategy: Optional[Dict[str, ExitFields]] = None
+    lot_size: Optional[Dict[str, Optional[int]]] = None    # {index: lots' units}, checked against Angel's; null removes
+
+    @field_validator("per_strategy")
+    @classmethod
+    def known_strategies(cls, v):
+        bad = [k for k in v or {} if k not in STRATEGIES]
+        if bad:
+            raise ValueError("unknown strategy %s (one of %s)" % (", ".join(bad), ", ".join(STRATEGIES)))
+        return v
+
+    @field_validator("lot_size")
+    @classmethod
+    def lot_sizes(cls, v):
+        if any(k not in INDICES or (n is not None and not 1 <= n <= 10000) for k, n in (v or {}).items()):
+            raise ValueError("lot_size wants {%s: 1..10000 or null}" % "|".join(INDICES))
+        return v
+
+
 class Paper(BaseModel):
     auto_execute: Optional[bool] = None
     demo_mode: Optional[bool] = None        # engine.DEMO_ACCOUNT / DEMO_STRATEGY_TRADES while on
@@ -206,16 +272,39 @@ class SettingsIn(BaseModel):
     account: Optional[Account] = None
     session: Optional[Session] = None
     exit: Optional[Exit] = None
+    exits: Optional[Exits] = None
     paper: Optional[Paper] = None
     strategies: Optional[Dict[str, Dict[str, object]]] = None
 
 
 def settings_view(cfg):
+    x = cfg.get("exits") or {}
     return {"account": cfg.get("account") or {}, "session": cfg.get("session") or {},
             "exit": {**(cfg.get("exit") or {}), **protect_cfg(cfg)},
+            "exits": {**exits.settings(cfg), "per_strategy": x.get("per_strategy") or {},
+                      "lot_size": x.get("lot_size") or {}},
             "paper": {"auto_execute": True, "demo_mode": False, "symbols": ["NIFTY", "SENSEX", "BANKNIFTY"],
                       **(cfg.get("paper") or {})},
             "strategies": {k: {"name": v["name"], **strategy_cfg(cfg, k)} for k, v in STRATEGIES.items()}}
+
+
+def merge_exits(x, sent):
+    """config exits with the fields sent merged in: a null removes that override; per_strategy and lot_size merge
+    by key (a null strategy field or index removes it)."""
+    x = dict(x or {})
+    for k, v in sent.items():
+        if v is None:
+            x.pop(k, None)
+        elif k == "per_strategy":
+            ps = dict(x.get(k) or {})
+            for key, vals in v.items():
+                ps[key] = {f: w for f, w in {**(ps.get(key) or {}), **vals}.items() if w is not None}
+            x[k] = {key: vals for key, vals in ps.items() if vals}
+        elif k == "lot_size":
+            x[k] = {i: n for i, n in {**(x.get(k) or {}), **v}.items() if n is not None}
+        else:
+            x[k] = v
+    return x
 
 
 def clean_strategy(key, vals):
@@ -275,6 +364,13 @@ async def post_settings(body: SettingsIn):
             part = getattr(body, section)
             if part is not None:
                 cfg[section] = {**(cfg.get(section) or {}), **part.model_dump(exclude_none=True)}
+        if body.exits is not None:
+            cfg["exits"] = merge_exits(cfg.get("exits"), body.exits.model_dump(exclude_unset=True))
+            for key in (None,) + tuple(STRATEGIES):
+                x = exits.settings(cfg, key)
+                if x["ladder_every"] > 0 and x["ladder_add"] > x["ladder_every"]:
+                    raise HTTPException(422, "exits%s: ladder_add %g must not exceed ladder_every %g" % (
+                        ".per_strategy." + key if key else "", x["ladder_add"], x["ladder_every"]))
         s = cfg.get("session") or {}
         if not s.get("entry_start", "09:30") < s.get("entry_end", "14:00") <= s.get("flat_by", "15:10"):
             raise HTTPException(422, "need entry_start < entry cutoff <= flat_by")
