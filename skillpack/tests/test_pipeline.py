@@ -145,6 +145,7 @@ class OneTradingDay(unittest.TestCase):
         self.step(firstrun, "init", *at("08:50"))
         cfg = self.read("config.json")
         cfg["account"]["capital_inr"] = 1000000
+        cfg["account"]["max_lots_per_trade"] = 2                         # the owner's lower cap (the hard cap is 3)
         cfg["api"]["risk_free_rate_pct"] = 6.5
         smart.write_json(os.path.join("trader", "config.json"), cfg)
         cal = self.read("calendar.json")
@@ -224,7 +225,7 @@ class OneTradingDay(unittest.TestCase):
         (o,) = self.read("orders.json")["orders"]
         self.assertEqual((o["ticket_id"], o["status"], o["lots"], o["quantity"], o["order_quantities"], o["limit_price"],
                           o["premium_stop"], o["target_premium"], o["underlying_stop"], o["target_underlying"]),
-                         ("T20261124-01", "DRAFT", 2, 130, [130], 155.7, 108.95, 249.2, 23515.0, 23657.5))   # 3 by risk: the 2-lot cap
+                         ("T20261124-01", "DRAFT", 2, 130, [130], 155.7, 108.95, 249.2, 23515.0, 23657.5))   # 3 by risk: the configured 2-lot cap
         risk = re.search(r"Risk\s+Rs ([\d,.]+) at the stop \+ Rs ([\d,.]+) charges = Rs ([\d,.]+) of", sized)
         self.assertEqual(o["risk_inr"], {"premium_at_stop": rupees(risk.group(1)),
                                          "charges_round_trip": rupees(risk.group(2)), "total": rupees(risk.group(3))})

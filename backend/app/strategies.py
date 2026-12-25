@@ -79,7 +79,7 @@ STRATEGIES = {
     "ORB": {"name": "Opening Range Breakout",
             "defaults": {"enabled": True, "stop_rule": "or-mid", "target_r": 2.0, "max_trades_per_day": 2}},
     "EMA_PULLBACK": {"name": "EMA Trend Pullback",
-                     "defaults": {"enabled": True, "fast": 9, "slow": 21, "pullback_bars": 3, "cooldown_bars": 6,
+                     "defaults": {"enabled": False, "fast": 9, "slow": 21, "pullback_bars": 3, "cooldown_bars": 6,
                                   "start_after": "09:45", "min_risk_pct": 0.05, "max_risk_pct": 0.6,
                                   "target_r": 2.0, "max_trades_per_day": 2}},
     "EMA_ORB": {"name": "EMA Pullback + ORB Hybrid",
@@ -98,7 +98,7 @@ STRATEGIES = {
     # +11.4R in 117 trades, profitable in 11 of 12 ten-day blocks, and all 51 one-setting neighbours stayed
     # profitable. The indicator's own 8 / 2000 with the volume filter on lost 4.9R.
     "LORENTZIAN": {"name": "Machine Learning: Lorentzian Classification",
-                   "defaults": {"enabled": False, "symbols": "NIFTY", "source": "hlc3", "neighbors_count": 16,
+                   "defaults": {"enabled": True, "symbols": "NIFTY,SENSEX,BANKNIFTY", "source": "hlc3", "neighbors_count": 16,
                                 "max_bars_back": 1000, "feature_count": 5, "color_compression": 1,
                                 "f1": "RSI", "f1_a": 14, "f1_b": 1, "f2": "WT", "f2_a": 10, "f2_b": 11,
                                 "f3": "CCI", "f3_a": 20, "f3_b": 1, "f4": "ADX", "f4_a": 20, "f4_b": 2,
@@ -113,6 +113,19 @@ STRATEGIES = {
                                 "use_rvol_feature": True, "rvol_feature_period": 20,
                                 "swing_bars": 4, "min_risk_pct": 0.05, "max_risk_pct": 0.6, "target_r": 3.0,
                                 "max_trades_per_day": 3}},
+    # trend-day runner: a 5-minute close at a new day high (low) once the day has moved move_pct % from its open, on
+    # the right side of the day's average price and with it sloping the trade's way; index stop stop_pct %, then a
+    # trail of trail_pct % from the best, held to the flat-by time. Its own exits only (no ATR / points / rupee
+    # lock). Off by default until the Accuracy Lab has judged it.
+    "RUNNER": {"name": "Trend-day Runner",
+               "defaults": {"enabled": False, "symbols": "NIFTY,SENSEX,BANKNIFTY", "start_after": "10:15",
+                            "move_pct": 0.5, "stop_pct": 0.4, "trail_pct": 0.3, "slope_bars": 6,
+                            "target_r": 3.0, "max_trades_per_day": 1}},
+    # app/intel.py: the multi-timeframe intelligence (1m / 5m / 15m setups, order flow, OI, confluence score).
+    # Its own decision settings live in config "intel" (intel.DEFAULTS); these are the paper trade's.
+    "SMART": {"name": "Smart Intelligence (MTF scalping)",
+              "defaults": {"enabled": True, "symbols": "NIFTY,SENSEX", "entry_start": "09:16",
+                           "target_r": 2.0, "max_trades_per_day": 4}},
 }
 # The paper trade's trailing stop, every strategy, off by default (engine.trail): once the index is trail_trigger_r
 # x the planned risk past the entry, the index stop follows the best closed 5-minute bar at trail_r x the risk
@@ -121,9 +134,33 @@ STRATEGIES = {
 # -4.4R (trail 1R from +1R), EMA_PULLBACK -0.0R -> +2.0R (break-even at +1R).
 for _s in STRATEGIES.values():
     _s["defaults"].update(trail_trigger_r=0.0, trail_r=1.0)
+# Each strategy's points lock, index max-loss stop and trend filter (app/intel.py: lock_stop, loss_stop, trend_veto),
+# on top of the trailing exits. Chosen on a one-year Angel One replay (2026-01-09..2026-12-24, NIFTY / BANKNIFTY /
+# SENSEX, 705 sessions, Black-Scholes premium on the real index, charges; train = first 60 % of the days, test = the
+# rest). Units: the index's minimum move (intel min_move_*: NIFTY 15, SENSEX 30, BANKNIFTY 35 points).
+#   ORB         lock at 0.6, keep 0.5, trail 0.6, max loss 2.5, with the 5m trend: 136 trades 77.9 % winners PF 1.58
+#               (train 74 % PF 1.37, test 85 % PF 2.03); before (ATR exits only) 131 trades 64.9 % PF 1.06
+#   LORENTZIAN  lock at 0.6, keep 0.5, trail 0.6, max loss 2.5, with the 5m trend, all three indices: 108 trades
+#               76.9 % PF 1.30 (train 68 % PF 0.91, test 88 % PF 2.14); before 66 trades 60.6 % PF 0.92
+#   SMART       NIFTY and SENSEX: 39 trades 84.6 % PF 1.36 (train 88 % PF 1.35, test 79 % PF 1.36); with BANKNIFTY
+#               69 trades 79.7 % PF 0.91 (its BANKNIFTY trades lost)
+#   EMA_PULLBACK  no setting tried (exits, max loss, time exits, trend filters, ATR-scaled units) kept it above
+#               PF 1: best 478 trades 70.7 % winners PF 0.55. Off by default
+#   EMA_ORB     23 trades 73.9 % PF 0.74 with these settings: too few and losing. Off (as before)
+#   OI_PCR      not replayable (Angel One serves no past option chains): the intelligence's global lock
+_LOCK = {"lock_on": True, "lock_at_mult": 0.6, "lock_keep_mult": 0.5, "lock_trail_mult": 0.6, "max_loss_mult": 2.5,
+         "trend_filter": "off", "entry_end": ""}          # entry_end "" = Settings > Session's entry cutoff
+# ORB entry_end 14:30: one year 137 -> 145 trades, 78.1 -> 79.3 % winners, PF 1.88 -> 2.11, net +26 % (train and test
+# both up); LORENTZIAN got worse with 14:30, so it keeps the session's 14:00
+for _k, _extra in {"ORB": {"trend_filter": "5m", "entry_end": "14:30"}, "EMA_PULLBACK": {"trend_filter": "15m"}, "EMA_ORB": {"trend_filter": "5m"},
+                   "LORENTZIAN": {"trend_filter": "5m"}, "SMART": {},
+                   "OI_PCR": {"lock_trail_mult": 0.8, "max_loss_mult": 0.0},
+                   "RUNNER": {"lock_on": False, "max_loss_mult": 0.0}}.items():
+    STRATEGIES[_k]["defaults"].update(_LOCK, **_extra)
+TREND_FILTERS = ("off", "5m", "15m")
 STOP_METHODS = ("ema", "atr", "swing")
 INDICES = ("NIFTY", "SENSEX", "BANKNIFTY")
-ZERO_OK = {"min_or_pct", "near_pct", "min_unwind_pct", "min_surge_pct",   # 0 is valid: it turns the filter off
+ZERO_OK = {"lock_keep_mult", "max_loss_mult", "min_or_pct", "near_pct", "min_unwind_pct", "min_surge_pct",   # 0 is valid: it turns the filter off
            "trail_trigger_r", "trail_r"}
 
 
@@ -509,6 +546,42 @@ def lorentzian_signals(symbol, date, recs, s):
     return out
 
 
+def runner_signals(symbol, date, bars, s):
+    """RUNNER on closed 5-minute bars: the first close beyond every earlier bar's high (low) of the day, after
+    start_after, once the close is move_pct % past the day's open, beyond the day's average typical price, with that
+    average up (down) over slope_bars bars. One signal a side; the trade limit makes it one a day."""
+    out, done = [], set()
+    if len(bars) < 3:
+        return out
+    o, cum, avg = bars[0]["open"], 0.0, []
+    for b in bars:
+        cum += (b["high"] + b["low"] + b["close"]) / 3
+        avg.append(cum / (len(avg) + 1))
+    n = int(s.get("slope_bars", 6))
+    for i in range(2, len(bars)):
+        b = bars[i]
+        if b["start_ist"] < s.get("start_after", "10:15"):
+            continue
+        hi, lo = max(x["high"] for x in bars[:i]), min(x["low"] for x in bars[:i])
+        slope = avg[i] - avg[max(0, i - n)]
+        mv = (b["close"] - o) / o * 100
+        side = None
+        if b["close"] > hi and mv >= float(s["move_pct"]) and b["close"] > avg[i] and slope > 0:
+            side = "bullish"
+        elif b["close"] < lo and -mv >= float(s["move_pct"]) and b["close"] < avg[i] and slope < 0:
+            side = "bearish"
+        if not side or side in done:
+            continue
+        done.add(side)
+        stop = b["close"] * (1 - float(s["stop_pct"]) / 100) if side == "bullish" else b["close"] * (1 + float(s["stop_pct"]) / 100)
+        sig = _signal("RUNNER", symbol, date, b, side, stop, float(s["target_r"]),
+                      "trend day: new day %s, %.2f %% from the open, above / below the day's average" % (
+                          "high" if side == "bullish" else "low", mv))
+        if sig:
+            out.append(sig)
+    return out
+
+
 def evaluate(cfg, symbol, date, prev_bars, bars, range_end="09:30", oi=None, lc=None):
     """Every enabled strategy's signals for today's closed bars. prev_bars None (the previous day
     could not be fetched) skips EMA_PULLBACK: EMAs seeded on less data would give different signals.
@@ -531,6 +604,9 @@ def evaluate(cfg, symbol, date, prev_bars, bars, range_end="09:30", oi=None, lc=
     s = strategy_cfg(cfg, "LORENTZIAN")
     if s["enabled"] and lc is not None and symbol in oi_symbols(s):
         out += lorentzian_signals(symbol, date, lc, s)
+    s = strategy_cfg(cfg, "RUNNER")
+    if s["enabled"] and symbol in oi_symbols(s):
+        out += runner_signals(symbol, date, bars, s)
     return out
 
 

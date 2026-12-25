@@ -207,6 +207,7 @@ export interface Snapshot {
   stats_today: Record<string, StrategyStats>;
   stats_all_time: Record<string, StrategyStats>;
   unrealized_net: number;
+  intel?: Record<string, any>;
 }
 
 export interface Notification {

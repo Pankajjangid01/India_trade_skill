@@ -22,6 +22,8 @@ def gate(sig, now, cfg, ctx):
     signal says whether the engine was down or the bar data came in late)."""
     sess, acct = cfg.get("session") or {}, cfg.get("account") or {}
     start, cutoff = sess.get("entry_start", "09:30"), sess.get("entry_end", "14:00")
+    start = (ctx.get("s") or {}).get("entry_start") or start     # SMART decides from 09:16: no fixed wait
+    cutoff = (ctx.get("s") or {}).get("entry_end") or cutoff     # a strategy's own cutoff (ORB 14:30)
     hm = now.strftime("%H:%M")
     closed_at = smart.parse_ist("%s %s" % (sig["date"], sig["bar_close_ist"]))
     age = (now - closed_at).total_seconds()
@@ -100,9 +102,10 @@ def estimated_bid(ltp, spread_pct, tick=0.05):
     return max(float(bid), float(t))
 
 
-def sizing(entry, pstop, inst, cfg, ch):
-    """in-budget's size(): lots from the max loss per trade and the capital cap, charges included."""
-    return size.size({"instrument": inst, "entry_premium": entry, "premium_stop": pstop}, cfg, ch)
+def sizing(entry, pstop, inst, cfg, ch, cash=None):
+    """in-budget's size(): lots from the max loss per trade and the capital cap, charges included (and the free cash
+    when given)."""
+    return size.size({"instrument": inst, "entry_premium": entry, "premium_stop": pstop}, cfg, ch, cash)
 
 
 def exit_reason(t, opt_ltp, und_ltp, hm):
@@ -140,6 +143,46 @@ def no_progress(t, bars, now):
         return False
     last_close = smart.parse_ist("%s %s" % (t["date"], want[-1])) + datetime.timedelta(minutes=5)
     return now >= last_close and len(got) == len(want)
+
+
+# One-year Angel One replay (auto lots): Rs 500 / 50 % flat 79.3 % winners, PF 1.73, +64,092; Rs 200 with the ladder
+# 40 -> 80 % at 6x: 80.4 % winners, PF 1.69, +60,265, max drawdown 19,791 (the owner's choice: more winners, ~6 % less)
+PROFIT_LOCK_DEFAULTS = {"profit_lock_rs_per_lot": 200.0, "profit_lock_keep_pct": 40.0,
+                        # the ladder: the % kept rises from keep_pct (at the lock) to keep_max_pct once the best is
+                        # ramp_x times the lock (a bigger move locks more of itself); keep_max_pct = keep_pct: flat
+                        "profit_lock_keep_max_pct": 80.0, "profit_lock_ramp_x": 6.0}
+
+
+def profit_lock_cfg(cfg):
+    """The rupee profit lock's settings (config exit.profit_lock_*): once a trade's net profit per lot has reached
+    profit_lock_rs_per_lot (0 = off), it is out when the profit falls back to profit_lock_keep_pct % of its best."""
+    x = dict(PROFIT_LOCK_DEFAULTS)
+    x.update({k: float(v) for k, v in (cfg.get("exit") or {}).items() if k in PROFIT_LOCK_DEFAULTS and v is not None})
+    return x
+
+
+def net_per_lot(entry, bid, lot, segment, ch):
+    """Net rupees of one lot bought at entry and sold at bid, after its round-trip charges."""
+    if bid is None:
+        return None
+    return pnl(entry, bid, [int(lot)], segment, ch)[2] if ch else (float(bid) - float(entry)) * int(lot)
+
+
+def profit_floor(peak, x):
+    """The net profit per lot the rupee lock keeps once armed (the best so far `peak` reached the lock), else None."""
+    lock = float(x["profit_lock_rs_per_lot"])
+    if lock <= 0 or peak is None or peak < lock:
+        return None
+    lo, hi = float(x["profit_lock_keep_pct"]), max(float(x["profit_lock_keep_pct"]), float(x.get("profit_lock_keep_max_pct", 0)))
+    ramp = max(1.01, float(x.get("profit_lock_ramp_x", 4.0)))
+    keep = lo + (hi - lo) * min(1.0, (peak / lock - 1.0) / (ramp - 1.0))
+    return round(peak * keep / 100.0, 2)
+
+
+def bid_for_net(entry, net, lot, segment, ch):
+    """The bid at which one lot nets `net` rupees (charges taken at the entry price: they barely move)."""
+    c = pnl(entry, entry, [int(lot)], segment, ch)[1] if ch else 0.0
+    return float(entry) + (float(net) + c) / int(lot)
 
 
 def pnl(entry, exit_price, qtys, segment, ch):

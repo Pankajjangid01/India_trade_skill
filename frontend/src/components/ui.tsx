@@ -50,9 +50,9 @@ export const STATUS_LABEL: Record<string, string> = {
 };
 
 export const StrategyBadge = ({ k }: { k: string }) => (
-  <Badge tone={k === "ORB" ? "violet" : k === "EMA_ORB" ? "green" : k === "OI_PCR" ? "amber" : k === "LORENTZIAN" ? "slate" : "blue"}>
+  <Badge tone={k === "ORB" ? "violet" : k === "EMA_ORB" ? "green" : k === "OI_PCR" ? "amber" : k === "LORENTZIAN" ? "slate" : k === "SMART" ? "red" : "blue"}>
     {k === "ORB" ? "ORB" : k === "EMA_PULLBACK" ? "EMA Pullback" : k === "EMA_ORB" ? "EMA + ORB" : k === "OI_PCR" ? "OI + PCR" :
-      k === "LORENTZIAN" ? "Lorentzian ML" : k}
+      k === "LORENTZIAN" ? "Lorentzian ML" : k === "SMART" ? "Smart AI" : k === "RUNNER" ? "Runner" : k}
   </Badge>
 );
 

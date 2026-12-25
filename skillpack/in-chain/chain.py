@@ -103,6 +103,9 @@ def contracts(rows, name, today, types):
     return out
 
 
+EXPIRY_DAY_CONTRACT = "next"
+
+
 def choose_expiry(expiries, now, last_entry):
     """The nearest expiry; the next one once it is the nearest's expiry day and past last_entry."""
     exps = sorted(expiries)
@@ -184,7 +187,11 @@ def take_snapshot(a, p, cfg, now):
     srow = spot_row(rows, name)
     if not by_exp or not srow:
         raise smart.SmartError("%s has no live options or no index or cash row in today's instrument master" % name)
-    expiry = choose_expiry(by_exp, now, sess.get("expiry_day_last_entry", "11:00"))
+    # options.expiry_day_contract "next": on an expiry day the next expiry from the open (the day's own contract
+    # loses its time value by 15:30); "same": the day's own until session.expiry_day_last_entry
+    roll = "00:00" if opts.get("expiry_day_contract", EXPIRY_DAY_CONTRACT) == "next" else \
+        sess.get("expiry_day_last_entry", "11:00")
+    expiry = choose_expiry(by_exp, now, roll)
     exp_rows = [r for r in by_exp[expiry] if (r.get("symbol") or "")[-2:] in ("CE", "PE")]
     seg, sseg = smart.segment(exp_rows[0]["exch_seg"]), smart.segment(srow["exch_seg"])
     computed = seg != "NFO"   # optionGreek is documented for NSE only
@@ -200,7 +207,7 @@ def take_snapshot(a, p, cfg, now):
     clock_ms = int(client.clock() * 1000)
     info = {"limiter": limiter, "notes": [], "expiry": expiry, "expiry_raw": exp_rows[0]["expiry"],
             "rows_master": {r["token"]: r for r in exp_rows}, "scale": scale, "rate": rate,
-            "rolled": expiry != min(by_exp), "last_entry": sess.get("expiry_day_last_entry", "11:00")}
+            "rolled": expiry != min(by_exp), "last_entry": roll}
     partial = []
 
     # spot: the feed when fresh, else a FULL quote
@@ -418,7 +425,9 @@ def snapshot_lines(chain, info, cfg):
     rows, exp = chain["rows"], info["expiry"]
     out = ["  " + smart.NOT_ADVICE,
            "  %-15s %s %s (%s), %s" % ("Expiry", smart.WEEKDAYS[exp.weekday()], exp.isoformat(), info["expiry_raw"],
-                                       "the next: past %s on the nearest's expiry day" % info["last_entry"]
+                                       ("the next: the nearest expires today (options.expiry_day_contract next)"
+                                        if info["last_entry"] == "00:00" else
+                                        "the next: past %s on the nearest's expiry day" % info["last_entry"])
                                        if info["rolled"] else "the nearest"),
            "  %-15s %s from %s, age %s s%s" % ("Spot", f2(chain["spot"]), info["spot_from"], f2(info["spot_age"], 1),
                                                ", STALE" if chain["stale"] else ""),

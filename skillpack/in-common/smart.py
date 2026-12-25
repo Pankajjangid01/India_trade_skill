@@ -801,6 +801,10 @@ def parse_tick(b):
     if b[0] >= 2 and len(b) >= 123:
         tick.update(volume=q(67), open=q(91) / 100.0, high=q(99) / 100.0, low=q(107) / 100.0,
                     close=q(115) / 100.0)
+        d = lambda off: struct.unpack_from("<d", b, off)[0]  # noqa: E731
+        bq, sq = d(75), d(83)               # total pending buy / sell quantity of the order book (doubles)
+        if bq == bq and sq == sq and 0 <= bq < 1e15 and 0 <= sq < 1e15:
+            tick.update(total_buy_qty=bq, total_sell_qty=sq)
     if b[0] == 3 and len(b) >= 379:
         tick.update(oi=q(131), upper_circuit=q(347) / 100.0, lower_circuit=q(355) / 100.0)
     return tick
@@ -976,6 +980,9 @@ CREATE TABLE IF NOT EXISTS latest (
 CREATE TABLE IF NOT EXISTS bars_1m (
     token TEXT, start_ms INTEGER, open REAL, high REAL, low REAL, close REAL,
     cum_volume INTEGER, oi INTEGER, ticks INTEGER, PRIMARY KEY (token, start_ms));
+CREATE TABLE IF NOT EXISTS book_1m (
+    token TEXT, start_ms INTEGER, buy_qty REAL, sell_qty REAL, buy_vol REAL, sell_vol REAL,
+    PRIMARY KEY (token, start_ms));
 """
 
 
@@ -990,9 +997,27 @@ class TickStore:
         self.db = sqlite3.connect(path, timeout=10)
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript(TICKS_SCHEMA)
-        self.latest, self.bars = {}, {}
+        self.latest, self.bars, self.book = {}, {}, {}
+        self.rule = {}           # token -> (last ltp, last cumulative volume, last tick direction): the tick rule
 
     def add(self, tick, recv_ms):
+        key = (tick["token"], tick["exch_ms"] - tick["exch_ms"] % 60000)
+        vol = tick.get("volume")
+        if tick.get("total_buy_qty") is not None or vol is not None:
+            bk = self.book.setdefault(key, [None, None, 0.0, 0.0])
+            if tick.get("total_buy_qty") is not None:   # the order book's last totals in each minute
+                bk[0], bk[1] = tick["total_buy_qty"], tick["total_sell_qty"]
+            # the tick rule: volume traded on an uptick was bought by an aggressive buyer, on a downtick sold;
+            # an unchanged price keeps the previous tick's direction (Lee-Ready's tick test)
+            last = self.rule.get(tick["token"])
+            if vol is not None:
+                side = 0
+                if last is not None:
+                    side = 1 if tick["ltp"] > last[0] else -1 if tick["ltp"] < last[0] else last[2]
+                    dv = vol - last[1]
+                    if 0 < dv and side:
+                        bk[2 if side > 0 else 3] += dv
+                self.rule[tick["token"]] = (tick["ltp"], vol, side)
         token, px, vol, oi = tick["token"], tick["ltp"], tick.get("volume"), tick.get("oi")
         self.latest[token] = (token, tick["exchange_type"], tick["exch_ms"], recv_ms, px, vol, oi,
                               tick.get("upper_circuit"), tick.get("lower_circuit"))
@@ -1007,7 +1032,7 @@ class TickStore:
             b[6] += 1
 
     def flush(self):
-        if not self.latest and not self.bars:
+        if not self.latest and not self.bars and not self.book:
             return
         with self.db:
             self.db.executemany("INSERT OR REPLACE INTO latest VALUES (?,?,?,?,?,?,?,?,?)", list(self.latest.values()))
@@ -1017,11 +1042,17 @@ class TickStore:
                 "cum_volume = coalesce(excluded.cum_volume, cum_volume), oi = coalesce(excluded.oi, oi), "
                 "ticks = ticks + excluded.ticks",
                 [(t, start) + tuple(b) for (t, start), b in self.bars.items()])
-        self.latest, self.bars = {}, {}
+            self.db.executemany(
+                "INSERT INTO book_1m VALUES (?,?,?,?,?,?) ON CONFLICT(token, start_ms) DO UPDATE SET "
+                "buy_qty = coalesce(excluded.buy_qty, buy_qty), sell_qty = coalesce(excluded.sell_qty, sell_qty), "
+                "buy_vol = coalesce(buy_vol, 0) + excluded.buy_vol, sell_vol = coalesce(sell_vol, 0) + excluded.sell_vol",
+                [(t, start) + tuple(v) for (t, start), v in self.book.items()])
+        self.latest, self.bars, self.book = {}, {}, {}
 
     def prune(self, before_ms):
         with self.db:
             self.db.execute("DELETE FROM bars_1m WHERE start_ms < ?", (before_ms,))
+            self.db.execute("DELETE FROM book_1m WHERE start_ms < ?", (before_ms,))
 
     def close(self):
         self.flush()
@@ -1099,6 +1130,17 @@ def read_bars(db_path, token, minutes, since_ms, exchange_now_ms):
 
 
 # ---------------------------------------------------------------- subscriptions
+
+def read_book(db_path, token, since_ms):
+    """[(start_ms, total buy qty, total sell qty, aggressive buy volume, aggressive sell volume)] per minute of a
+    token since since_ms: the order book's last totals and the tick-rule split of the volume traded (the feed's
+    Quote / SnapQuote ticks; empty for indices, which have neither)."""
+    try:
+        return _read(db_path, "SELECT start_ms, buy_qty, sell_qty, buy_vol, sell_vol FROM book_1m WHERE token = ? "
+                              "AND start_ms >= ? ORDER BY start_ms", (str(token), since_ms))
+    except sqlite3.OperationalError:            # a tick store from before book_1m existed
+        return []
+
 
 def subscribe(trader, owner, items):
     """Ask the feed to stream `items` for `owner`: [{"segment": "NFO", "token": "...",

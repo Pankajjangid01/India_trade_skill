@@ -12,7 +12,7 @@ lot fewer at a time until the premium risk at the stop plus the round-trip
 charges (BUY at the entry, SELL at the stop, one brokerage per executed order)
 fits the max loss. The capital used (premium x quantity) stays within
 account.max_capital_per_trade_pct of capital and within --cash, and the lots
-never exceed HARD_MAX_LOTS (2; account.max_lots_per_trade may only lower it).
+never exceed HARD_MAX_LOTS (3; account.max_lots_per_trade may only lower it).
 The quantity is split by the freeze quantity into one entry per order you would type.
 
 Exit codes: 0 = sized (written with --write), 1 = zero lots or an error.
@@ -28,7 +28,7 @@ sys.path.insert(0, os.path.join(HERE, "..", "in-common"))
 import smart  # noqa: E402
 
 SOURCE = "plan.json + config.json + charges.json"
-HARD_MAX_LOTS = 2       # the owner's absolute maximum per trade (lots, not units); config may only lower it
+HARD_MAX_LOTS = 3       # the owner's absolute maximum per trade (lots, not units); config may only lower it
 
 
 def max_lots(cfg):

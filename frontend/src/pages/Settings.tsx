@@ -1,6 +1,17 @@
 import { useEffect, useState } from "react";
 import { api } from "../services/api";
 import { Card } from "../components/ui";
+import { Hint, HowTo } from "../components/help";
+
+const STRAT_ABOUT: Record<string, string> = {
+  SMART: "Multi-timeframe scalping with the intelligence score (15m direction, 5m setup, 1m entry).",
+  ORB: "Opening Range Breakout: a 5-minute close outside the 09:15-09:30 range.",
+  EMA_PULLBACK: "Pullback to the 9 EMA inside a 9/21 EMA trend. Off by default: lost money over a year with every setting tried.",
+  EMA_ORB: "EMA trend + opening-range breakout. Off by default: lost money over a year.",
+  OI_PCR: "Option-chain OI and put-call ratio. Cannot be replayed (no past option chains): judged live only.",
+  LORENTZIAN: "Machine-learning classifier on 5-minute bars with a kernel trend line.",
+  RUNNER: "Trend-day runner: on a day already up (down) move % from its open, buys the 5-minute close at a new day high (low) above (below) the day's average, stop stop % away, then trails trail % from the best and holds to the flat-by time. About half its trades win, but the winners are big. Off by default: turn it on to use it.",
+};
 
 // Loaded from and saved to the backend (trader/config.json). Nothing is kept in the browser.
 const FIELDS: Record<string, [string, string, string, string?][]> = {
@@ -9,7 +20,8 @@ const FIELDS: Record<string, [string, string, string, string?][]> = {
     ["risk_per_trade_pct", "Max loss per trade (% of capital)", "number"],
     ["max_daily_loss_pct", "Daily loss limit (% of capital, realised)", "number"],
     ["max_trades_per_day", "Max trades per day (all strategies)", "number"],
-    ["max_lots_per_trade", "Max lots per trade (1 or 2; never more than 2, empty = 2)", "number"],
+    ["max_lots_per_trade", "Max lots per trade (1 to 3; the bot decides how many up to this)", "number"],
+    ["lot_mode", "Lot sizing", "text"],
     ["max_consecutive_losses", "Max losses in a row (today)", "number"],
     ["max_capital_per_trade_pct", "Max capital per trade (%)", "number"],
   ],
@@ -58,11 +70,72 @@ const edited = (now: any, was: any) =>
 const editedEach = (now: any, was: any) =>
   Object.fromEntries(Object.keys(now || {}).map((k) => [k, edited(now[k], (was || {})[k])]).filter(([, c]) => Object.keys(c).length));
 
+// the per-strategy exit and filter settings (app/intel.py lock_stop / loss_stop / trend_veto); units: the index's
+// minimum move (NIFTY 15, SENSEX 30, BANKNIFTY 35 points)
+const STRAT_HELP: Record<string, string> = {
+  enabled: "turn this strategy on or off",
+  symbols: "which indices it trades (comma-separated: NIFTY,SENSEX,BANKNIFTY)",
+  target_r: "the plan's target in R (risk multiples); with exit mode atr the trailing exits decide, not this target",
+  max_trades_per_day: "most trades this strategy takes in a day",
+  trail_trigger_r: "index trailing stop: start once the trade is this x the risk in profit (0 = off)",
+  trail_r: "index trailing stop distance in R (0 = break-even)",
+  entry_start: "no entries before this time",
+  start_after: "no entries before this time",
+  fast: "fast EMA length (5-minute bars)",
+  slow: "slow EMA length (5-minute bars)",
+  pullback_bars: "bars the pullback to the fast EMA may take",
+  cooldown_bars: "bars to wait after a signal before the next one on the same side",
+  min_risk_pct: "skip signals whose stop is closer than this % of the price",
+  max_risk_pct: "skip signals whose stop is further than this % of the price",
+  move_pct: "RUNNER: the day must already have moved this % from its open",
+  stop_pct: "RUNNER: index stop this % from the entry",
+  trail_pct: "RUNNER: once this % in profit, the stop follows the best price at this %",
+  slope_bars: "RUNNER: the day's average must be rising (falling) over this many 5-minute bars",
+  entry_end: "no new trades after this time (empty = the Session cutoff)",
+  stop_rule: "ORB's stop: or-mid (middle of the opening range) or or-opposite (the other side of the range)",
+  lock_on: "points lock on top of the trailing stop",
+  lock_at_mult: "arm the lock once the index has moved this x the minimum move",
+  lock_keep_mult: "then the index stop is at least entry + this x the minimum move",
+  lock_trail_mult: "and trails the best price by this x the minimum move",
+  max_loss_mult: "index stop this x the minimum move from the entry (0 = only the strategy's own stop)",
+  trend_filter: "reject signals against the 5m / 15m trend",
+};
+
+// the intelligence's settings in plain words (config "intel", backend app/intel.py DEFAULTS)
+const INTEL_HELP: Record<string, string> = {
+  min_score: "a SMART setup trades only at this score (0-100) or more",
+  confirm_min_score: "every other strategy's signal needs this intelligence score or it is rejected",
+  confirm_strategies: "check every strategy's signal with the intelligence (score + vetoes)",
+  conflict_gap: "if buy and sell score within this many points of each other: conflict, no trade",
+  cooldown_min: "minutes between two SMART signals on the same index",
+  max_signals_per_day: "most SMART signals a day per index",
+  start: "SMART's first entry time", last_entry: "SMART's last entry time",
+  chop_crosses: "the price crossed VWAP this often in 30 minutes = choppy, no trade",
+  htf_veto: "no SMART trade against a strong 15-minute trend",
+  of_veto: "no trade when futures order flow clearly goes the other way",
+  of_veto_delta: "how strong the opposite order flow must be to veto (0-1)",
+  of_divergence_veto: "no trade when price and order flow disagree (divergence)",
+  of_min_score_1m: "a 1-minute entry needs at least this much order-flow support (0-1)",
+  min_risk_mult: "the smallest stop, x the minimum move", room_veto_mult: "no trade if the next level is closer than this x the minimum move",
+  lock_on: "points lock fallback for strategies without their own", lock_at_mult: "fallback: arm at this x the minimum move",
+  lock_keep_mult: "fallback: keep this x the minimum move", lock_trail_mult: "fallback: trail by this x the minimum move",
+  max_loss_mult: "fallback max loss, x the minimum move (0 = off)",
+  OPENING_DRIVE: "setup: strong first 25 minutes with order flow", BREAK_RETEST: "setup: break of a level, then a retest (off: lost money in tests)",
+  MOMENTUM_1M: "setup: 1-minute momentum burst (off: lost money in tests)", PULLBACK_5M: "setup: 5-minute pullback in trend (off: lost money over a year)",
+  VWAP_RECLAIM: "setup: price takes back VWAP with the trend", TREND_15M: "setup: 15-minute trend continuation",
+};
+const helpFor = (k: string) =>
+  INTEL_HELP[k] ?? (k.startsWith("w_") ? "weight of this layer in the 0-100 score" :
+    k.startsWith("min_move_") ? "minimum move in index points: a milestone and room filter, not a fixed exit" :
+      k.startsWith("max_risk_") ? "widest SMART stop in index points for this index" : undefined);
+
 export const SettingsPage = () => {
   const [s, setS] = useState<any>(null);
   const [loaded, setLoaded] = useState<any>(null);
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [saving, setSaving] = useState(false);
+  const [bench, setBench] = useState<any>(null);
+  const [acct, setAcct] = useState<any>(null);
   const show = (x: any) => {
     setS(x);
     setLoaded(x);
@@ -70,6 +143,8 @@ export const SettingsPage = () => {
 
   useEffect(() => {
     api.settings().then(show).catch((e) => setMsg({ ok: false, text: e.message }));
+    api.labBenchmark().then(setBench).catch(() => {});
+    api.account().then(setAcct).catch(() => {});
   }, []);
 
   if (!s) return msg ? <p className="text-red-600">{msg.text}</p> : <p className="text-slate-500">Loading settings…</p>;
@@ -85,7 +160,7 @@ export const SettingsPage = () => {
     setMsg(null);
     try {
       const body: Record<string, any> = {};
-      for (const sec of ["account", "session", "exit", "paper"]) {
+      for (const sec of ["account", "session", "exit", "paper", "intel"]) {
         const c = edited(s[sec], loaded[sec]);
         if (Object.keys(c).length) body[sec] = c;
       }
@@ -130,6 +205,17 @@ export const SettingsPage = () => {
             <option value="atr">atr (atr_mult x ATR14)</option>
             <option value="swing">swing (lowest low / highest high of swing_bars)</option>
           </select>
+        ) : k === "lot_mode" ? (
+          <select value={v || "auto"} onChange={(e) => set(sec, k, e.target.value)} className={input}>
+            <option value="auto">auto: the bot decides 1 to max lots per trade (its stop vs your max loss on the balance, losses today, free cash)</option>
+            <option value="fixed">fixed: always the max lots (the money limits still apply)</option>
+          </select>
+        ) : k === "trend_filter" ? (
+          <select value={v} onChange={(e) => set(sec, k, e.target.value, strat)} className={input}>
+            <option value="off">off (no trend filter)</option>
+            <option value="5m">5m (no trade against the 5-minute trend)</option>
+            <option value="15m">15m (no trade against the 15-minute trend)</option>
+          </select>
         ) : typeof v === "boolean" ? (
           <input type="checkbox" checked={v} onChange={(e) => set(sec, k, e.target.checked, strat)} className="ml-2" />
         ) : (
@@ -161,8 +247,40 @@ export const SettingsPage = () => {
         </button>
       </div>
       {msg && <p className={`text-sm mb-4 ${msg.ok ? "text-green-700" : "text-red-600"}`}>{msg.text}</p>}
+      <HowTo title="New here? How Settings work">
+        <p>Change a value and press <b>Save</b> (top right). The engine uses it from its next cycle; nothing else needs a restart.</p>
+        <p>The defaults are the best settings found on a one-year test (see Accuracy Lab). Start with the <b>Profit lock</b> and <b>Account</b> cards; leave the rest unless you have tested a change in Replay or the Accuracy Lab.</p>
+        <p>All trades are paper trades: no real order is ever placed. See <b>Guide &amp; help</b> in the menu for every term.</p>
+      </HowTo>
+      <Card title="Profit lock (₹ per lot)">
+        <div className="grid md:grid-cols-2 gap-4">
+          {field("exit", "profit_lock_rs_per_lot", "Lock profit once a trade makes this much a lot (₹, after charges; 0 = off)", "number", undefined,
+            "Default ₹200. With 2 lots the trade locks at ₹400 in total.")}
+          {field("exit", "profit_lock_keep_pct", "Then keep at least this % of the best profit", "number", undefined,
+            "Default 40% right at the lock: a trade at ₹200 a lot closes if it falls back to ₹80.")}
+          {field("exit", "profit_lock_keep_max_pct", "Smart lock: a bigger profit keeps up to this %", "number", undefined,
+            "Default 80%. The % kept rises step by step as the profit grows (set it equal to the % above for a flat lock).")}
+          {field("exit", "profit_lock_ramp_x", "... reached when the profit is this many times the lock", "number", undefined,
+            "Default 6: at ₹1,200 a lot (6 x ₹200) it keeps 80% = ₹960; at ₹700 it keeps 60% = ₹420.")}
+        </div>
+        <p className="text-xs text-slate-500 mt-3">
+          Works together with the stop-loss, the ATR trailing stop and each strategy's points lock (Strategy cards below): whichever is
+          tighter closes the trade. Stops only ever move in your favour.<Hint k="rupee_lock" />
+        </p>
+      </Card>
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         <Card title="Account & risk limits">
+          {acct && (
+            <div className="grid grid-cols-3 gap-2 mb-4 text-sm">
+              <div className="rounded bg-slate-50 p-2"><span className="block text-xs text-slate-500">Balance</span>₹{Math.round(acct.balance).toLocaleString("en-IN")}</div>
+              <div className="rounded bg-slate-50 p-2"><span className="block text-xs text-slate-500">In open trades</span>₹{Math.round(acct.open_cost).toLocaleString("en-IN")}</div>
+              <div className="rounded bg-slate-50 p-2"><span className="block text-xs text-slate-500">Free cash</span>₹{Math.round(acct.free_cash).toLocaleString("en-IN")}</div>
+              <p className="col-span-3 text-xs text-slate-500">
+                Balance = capital + every closed paper trade's net P&amp;L. Lots are sized on the balance: the max loss % and capital cap %
+                apply to it, and a trade never costs more than the free cash.<Hint k="lots_auto" />
+              </p>
+            </div>
+          )}
           <div className="space-y-3">{FIELDS.account.map(([k, l, t]) => field("account", k, l, t))}</div>
         </Card>
         <div>
@@ -301,12 +419,38 @@ export const SettingsPage = () => {
             </Card>
           </div>
         )}
+        {s.intel && (
+          <Card title="Smart Intelligence: decision, order flow, points lock (every strategy)">
+            <p className="text-xs text-slate-500 mb-3">
+              min score = the confluence score (0-100) a SMART setup needs; confirm min score = what every other strategy's signal
+              needs (confirm strategies on). min move / max risk are index points per index: the minimum move is a milestone and a
+              room filter, never a fixed exit. Points lock: once the index moves lock at x min move, the stop goes to entry + keep x
+              min move, then trails by trail x min move. w_* = layer weights. Tune these with the Accuracy Lab's optimizer.
+            </p>
+            <div className="grid grid-cols-3 gap-3">
+              {Object.keys(s.intel).map((k) =>
+                field("intel", k, k.replace(/_/g, " "), typeof s.intel[k] === "number" ? "number" : "text", undefined, helpFor(k)))}
+            </div>
+          </Card>
+        )}
         {Object.entries(s.strategies).map(([key, cfg]: any) => (
           <Card key={key} title={`${cfg.name} (${key})`}>
+            <p className="text-sm text-slate-600 mb-1">{STRAT_ABOUT[key]}</p>
+            {(() => {
+              const m = bench?.by_lots?.["1"]?.[key] || bench?.off_by_default?.[key];
+              return m ? (
+                <p className="text-xs mb-3">
+                  <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-700">
+                    1-year test ({bench.dates[0]} to {bench.dates[1]}): {m.trades} trades · win rate {m.win_rate}% · PF {m.profit_factor ?? "—"} · net ₹{Math.round(m.net_pnl).toLocaleString("en-IN")} a lot
+                  </span>
+                  <Hint k="pf" />
+                </p>
+              ) : <p className="text-xs text-slate-400 mb-3">No one-year test result for this strategy.</p>;
+            })()}
             <div className="grid grid-cols-2 gap-3">
               {Object.keys(cfg)
                 .filter((k) => k !== "name")
-                .map((k) => field("strategies", k, k.replace(/_/g, " "), typeof cfg[k] === "number" ? "number" : "text", key))}
+                .map((k) => field("strategies", k, k.replace(/_/g, " "), typeof cfg[k] === "number" ? "number" : "text", key, STRAT_HELP[k]))}
             </div>
           </Card>
         ))}

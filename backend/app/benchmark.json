@@ -1,0 +1,653 @@
+{
+ "title": "One-year replay on Angel One data",
+ "dates": [
+  "2026-01-09",
+  "2026-12-24"
+ ],
+ "days": 235,
+ "symbols": [
+  "NIFTY",
+  "BANKNIFTY",
+  "SENSEX"
+ ],
+ "sessions": 705,
+ "split": {
+  "train": [
+   "2026-01-09",
+   "2026-08-10"
+  ],
+  "test_from": "2026-08-10"
+ },
+ "model": "Black-Scholes premium on the real index (IV = previous day's India VIX, real days to expiry, strike at delta 0.45, next expiry on an expiry day), 0.4 % spread, real charges",
+ "by_lots": {
+  "auto": {
+   "LORENTZIAN": {
+    "trades": 95,
+    "wins": 72,
+    "losses": 23,
+    "win_rate": 75.8,
+    "net_pnl": 9697.52,
+    "avg_pnl": 102.08,
+    "avg_win": 608.08,
+    "avg_loss": -1481.93,
+    "profit_factor": 1.28,
+    "max_drawdown": -12121.44,
+    "avg_points": 12.24,
+    "reasons": {
+     "LC_EXIT_4_BARS": 7,
+     "POINTS_LOCK": 58,
+     "PROFIT_LOCK": 19,
+     "SL_POINTS": 11
+    }
+   },
+   "ORB": {
+    "trades": 146,
+    "wins": 119,
+    "losses": 27,
+    "win_rate": 81.5,
+    "net_pnl": 43911.68,
+    "avg_pnl": 300.76,
+    "avg_win": 714.72,
+    "avg_loss": -1523.72,
+    "profit_factor": 2.07,
+    "max_drawdown": -8252.03,
+    "avg_points": 16.2,
+    "reasons": {
+     "POINTS_LOCK": 91,
+     "PROFIT_LOCK": 36,
+     "SL_MAX_RISK": 1,
+     "SL_POINTS": 16,
+     "TREND_EXIT": 2
+    }
+   },
+   "SMART": {
+    "trades": 45,
+    "wins": 39,
+    "losses": 6,
+    "win_rate": 86.7,
+    "net_pnl": 7390.86,
+    "avg_pnl": 164.24,
+    "avg_win": 510.82,
+    "avg_loss": -2088.54,
+    "profit_factor": 1.59,
+    "max_drawdown": -4065.51,
+    "avg_points": 10.22,
+    "reasons": {
+     "POINTS_LOCK": 34,
+     "PROFIT_LOCK": 5,
+     "SL_UNDERLYING": 6
+    }
+   }
+  },
+  "1": {
+   "LORENTZIAN": {
+    "trades": 95,
+    "wins": 72,
+    "losses": 23,
+    "win_rate": 75.8,
+    "net_pnl": 2624.75,
+    "avg_pnl": 27.63,
+    "avg_win": 257.25,
+    "avg_loss": -691.19,
+    "profit_factor": 1.17,
+    "max_drawdown": -5479.12,
+    "avg_points": 12.24,
+    "reasons": {
+     "LC_EXIT_4_BARS": 7,
+     "POINTS_LOCK": 58,
+     "PROFIT_LOCK": 19,
+     "SL_POINTS": 11
+    }
+   },
+   "ORB": {
+    "trades": 146,
+    "wins": 119,
+    "losses": 27,
+    "win_rate": 81.5,
+    "net_pnl": 16855.64,
+    "avg_pnl": 115.45,
+    "avg_win": 330.31,
+    "avg_loss": -831.52,
+    "profit_factor": 1.75,
+    "max_drawdown": -3283.93,
+    "avg_points": 16.2,
+    "reasons": {
+     "POINTS_LOCK": 91,
+     "PROFIT_LOCK": 36,
+     "SL_MAX_RISK": 1,
+     "SL_POINTS": 16,
+     "TREND_EXIT": 2
+    }
+   },
+   "SMART": {
+    "trades": 45,
+    "wins": 39,
+    "losses": 6,
+    "win_rate": 86.7,
+    "net_pnl": 2466.02,
+    "avg_pnl": 54.8,
+    "avg_win": 177.73,
+    "avg_loss": -744.23,
+    "profit_factor": 1.55,
+    "max_drawdown": -1396.06,
+    "avg_points": 10.22,
+    "reasons": {
+     "POINTS_LOCK": 34,
+     "PROFIT_LOCK": 5,
+     "SL_UNDERLYING": 6
+    }
+   }
+  },
+  "2": {
+   "LORENTZIAN": {
+    "trades": 95,
+    "wins": 72,
+    "losses": 23,
+    "win_rate": 75.8,
+    "net_pnl": 6998.99,
+    "avg_pnl": 73.67,
+    "avg_win": 498.38,
+    "avg_loss": -1255.83,
+    "profit_factor": 1.24,
+    "max_drawdown": -10007.31,
+    "avg_points": 12.24,
+    "reasons": {
+     "LC_EXIT_4_BARS": 7,
+     "POINTS_LOCK": 58,
+     "PROFIT_LOCK": 19,
+     "SL_POINTS": 11
+    }
+   },
+   "ORB": {
+    "trades": 146,
+    "wins": 119,
+    "losses": 27,
+    "win_rate": 81.5,
+    "net_pnl": 33372.24,
+    "avg_pnl": 228.58,
+    "avg_win": 590.28,
+    "avg_loss": -1365.6,
+    "profit_factor": 1.91,
+    "max_drawdown": -6399.56,
+    "avg_points": 16.2,
+    "reasons": {
+     "POINTS_LOCK": 91,
+     "PROFIT_LOCK": 36,
+     "SL_MAX_RISK": 1,
+     "SL_POINTS": 16,
+     "TREND_EXIT": 2
+    }
+   },
+   "SMART": {
+    "trades": 45,
+    "wins": 39,
+    "losses": 6,
+    "win_rate": 86.7,
+    "net_pnl": 4813.12,
+    "avg_pnl": 106.96,
+    "avg_win": 352.41,
+    "avg_loss": -1488.46,
+    "profit_factor": 1.54,
+    "max_drawdown": -2792.12,
+    "avg_points": 10.22,
+    "reasons": {
+     "POINTS_LOCK": 34,
+     "PROFIT_LOCK": 5,
+     "SL_UNDERLYING": 6
+    }
+   }
+  },
+  "3": {
+   "LORENTZIAN": {
+    "trades": 95,
+    "wins": 72,
+    "losses": 23,
+    "win_rate": 75.8,
+    "net_pnl": 9697.52,
+    "avg_pnl": 102.08,
+    "avg_win": 608.08,
+    "avg_loss": -1481.93,
+    "profit_factor": 1.28,
+    "max_drawdown": -12121.44,
+    "avg_points": 12.24,
+    "reasons": {
+     "LC_EXIT_4_BARS": 7,
+     "POINTS_LOCK": 58,
+     "PROFIT_LOCK": 19,
+     "SL_POINTS": 11
+    }
+   },
+   "ORB": {
+    "trades": 146,
+    "wins": 119,
+    "losses": 27,
+    "win_rate": 81.5,
+    "net_pnl": 43911.68,
+    "avg_pnl": 300.76,
+    "avg_win": 714.72,
+    "avg_loss": -1523.72,
+    "profit_factor": 2.07,
+    "max_drawdown": -8252.03,
+    "avg_points": 16.2,
+    "reasons": {
+     "POINTS_LOCK": 91,
+     "PROFIT_LOCK": 36,
+     "SL_MAX_RISK": 1,
+     "SL_POINTS": 16,
+     "TREND_EXIT": 2
+    }
+   },
+   "SMART": {
+    "trades": 45,
+    "wins": 39,
+    "losses": 6,
+    "win_rate": 86.7,
+    "net_pnl": 7390.86,
+    "avg_pnl": 164.24,
+    "avg_win": 510.82,
+    "avg_loss": -2088.54,
+    "profit_factor": 1.59,
+    "max_drawdown": -4065.51,
+    "avg_points": 10.22,
+    "reasons": {
+     "POINTS_LOCK": 34,
+     "PROFIT_LOCK": 5,
+     "SL_UNDERLYING": 6
+    }
+   }
+  }
+ },
+ "train_by": {
+  "LORENTZIAN": {
+   "trades": 53,
+   "wins": 35,
+   "losses": 18,
+   "win_rate": 66.0,
+   "net_pnl": -2388.93,
+   "avg_pnl": -45.07,
+   "avg_win": 267.43,
+   "avg_loss": -652.71,
+   "profit_factor": 0.8,
+   "max_drawdown": -5456.62,
+   "avg_points": 9.65,
+   "reasons": {
+    "LC_EXIT_4_BARS": 5,
+    "POINTS_LOCK": 31,
+    "PROFIT_LOCK": 9,
+    "SL_POINTS": 8
+   }
+  },
+  "ORB": {
+   "trades": 93,
+   "wins": 73,
+   "losses": 20,
+   "win_rate": 78.5,
+   "net_pnl": 9299.24,
+   "avg_pnl": 99.99,
+   "avg_win": 335.67,
+   "avg_loss": -760.24,
+   "profit_factor": 1.61,
+   "max_drawdown": -3097.61,
+   "avg_points": 14.56,
+   "reasons": {
+    "POINTS_LOCK": 55,
+    "PROFIT_LOCK": 25,
+    "SL_MAX_RISK": 1,
+    "SL_POINTS": 12
+   }
+  },
+  "SMART": {
+   "trades": 28,
+   "wins": 25,
+   "losses": 3,
+   "win_rate": 89.3,
+   "net_pnl": 1513.17,
+   "avg_pnl": 54.04,
+   "avg_win": 158.04,
+   "avg_loss": -812.63,
+   "profit_factor": 1.62,
+   "max_drawdown": -1251.86,
+   "avg_points": 10.88,
+   "reasons": {
+    "POINTS_LOCK": 23,
+    "PROFIT_LOCK": 2,
+    "SL_UNDERLYING": 3
+   }
+  }
+ },
+ "test_by": {
+  "LORENTZIAN": {
+   "trades": 42,
+   "wins": 37,
+   "losses": 5,
+   "win_rate": 88.1,
+   "net_pnl": 5013.68,
+   "avg_pnl": 119.37,
+   "avg_win": 247.63,
+   "avg_loss": -829.7,
+   "profit_factor": 2.21,
+   "max_drawdown": -2180.55,
+   "avg_points": 15.49,
+   "reasons": {
+    "LC_EXIT_4_BARS": 2,
+    "POINTS_LOCK": 27,
+    "PROFIT_LOCK": 10,
+    "SL_POINTS": 3
+   }
+  },
+  "ORB": {
+   "trades": 53,
+   "wins": 46,
+   "losses": 7,
+   "win_rate": 86.8,
+   "net_pnl": 7556.4,
+   "avg_pnl": 142.57,
+   "avg_win": 321.79,
+   "avg_loss": -1035.17,
+   "profit_factor": 2.04,
+   "max_drawdown": -1356.3,
+   "avg_points": 19.07,
+   "reasons": {
+    "POINTS_LOCK": 36,
+    "PROFIT_LOCK": 11,
+    "SL_POINTS": 4,
+    "TREND_EXIT": 2
+   }
+  },
+  "SMART": {
+   "trades": 17,
+   "wins": 14,
+   "losses": 3,
+   "win_rate": 82.4,
+   "net_pnl": 952.85,
+   "avg_pnl": 56.05,
+   "avg_win": 212.88,
+   "avg_loss": -675.83,
+   "profit_factor": 1.47,
+   "max_drawdown": -1260.3,
+   "avg_points": 9.13,
+   "reasons": {
+    "POINTS_LOCK": 11,
+    "PROFIT_LOCK": 3,
+    "SL_UNDERLYING": 3
+   }
+  }
+ },
+ "windows": {
+  "SMART": [
+   {
+    "days": 5,
+    "windows": 28,
+    "min": 75.0,
+    "median": 100.0,
+    "share_70": 100.0
+   },
+   {
+    "days": 10,
+    "windows": 67,
+    "min": 50.0,
+    "median": 85.7,
+    "share_70": 80.6
+   },
+   {
+    "days": 20,
+    "windows": 114,
+    "min": 50.0,
+    "median": 83.3,
+    "share_70": 83.3
+   },
+   {
+    "days": 30,
+    "windows": 155,
+    "min": 60.0,
+    "median": 88.9,
+    "share_70": 93.5
+   },
+   {
+    "days": 60,
+    "windows": 200,
+    "min": 71.4,
+    "median": 85.7,
+    "share_70": 100.0
+   },
+   {
+    "days": 90,
+    "windows": 200,
+    "min": 79.3,
+    "median": 84.6,
+    "share_70": 100.0
+   },
+   {
+    "days": 120,
+    "windows": 200,
+    "min": 80.6,
+    "median": 84.6,
+    "share_70": 100.0
+   }
+  ],
+  "ORB": [
+   {
+    "days": 5,
+    "windows": 106,
+    "min": 33.3,
+    "median": 83.3,
+    "share_70": 67.9
+   },
+   {
+    "days": 10,
+    "windows": 189,
+    "min": 50.0,
+    "median": 83.3,
+    "share_70": 82.5
+   },
+   {
+    "days": 20,
+    "windows": 200,
+    "min": 58.3,
+    "median": 81.8,
+    "share_70": 85.0
+   },
+   {
+    "days": 30,
+    "windows": 200,
+    "min": 65.0,
+    "median": 82.4,
+    "share_70": 94.0
+   },
+   {
+    "days": 60,
+    "windows": 200,
+    "min": 70.2,
+    "median": 82.9,
+    "share_70": 100.0
+   },
+   {
+    "days": 90,
+    "windows": 200,
+    "min": 71.7,
+    "median": 80.4,
+    "share_70": 100.0
+   },
+   {
+    "days": 120,
+    "windows": 200,
+    "min": 74.4,
+    "median": 78.8,
+    "share_70": 100.0
+   }
+  ],
+  "LORENTZIAN": [
+   {
+    "days": 5,
+    "windows": 61,
+    "min": 33.3,
+    "median": 80.0,
+    "share_70": 57.4
+   },
+   {
+    "days": 10,
+    "windows": 144,
+    "min": 33.3,
+    "median": 80.0,
+    "share_70": 67.4
+   },
+   {
+    "days": 20,
+    "windows": 184,
+    "min": 25.0,
+    "median": 71.4,
+    "share_70": 58.7
+   },
+   {
+    "days": 30,
+    "windows": 200,
+    "min": 50.0,
+    "median": 75.0,
+    "share_70": 63.0
+   },
+   {
+    "days": 60,
+    "windows": 200,
+    "min": 55.6,
+    "median": 70.6,
+    "share_70": 50.5
+   },
+   {
+    "days": 90,
+    "windows": 200,
+    "min": 57.1,
+    "median": 70.4,
+    "share_70": 56.0
+   },
+   {
+    "days": 120,
+    "windows": 200,
+    "min": 59.5,
+    "median": 73.0,
+    "share_70": 55.0
+   }
+  ]
+ },
+ "off_by_default": {
+  "EMA_ORB": {
+   "trades": 23,
+   "wins": 17,
+   "losses": 6,
+   "win_rate": 73.9,
+   "net_pnl": -1576.46,
+   "avg_pnl": -68.54,
+   "avg_win": 258.35,
+   "avg_loss": -994.73,
+   "profit_factor": 0.74,
+   "max_drawdown": -4889.35,
+   "avg_points": 5.2,
+   "reasons": {
+    "POINTS_LOCK": 18,
+    "SL_POINTS": 5
+   }
+  },
+  "EMA_PULLBACK": {
+   "trades": 478,
+   "wins": 338,
+   "losses": 140,
+   "win_rate": 70.7,
+   "net_pnl": -54181.02,
+   "avg_pnl": -113.35,
+   "avg_win": 192.02,
+   "avg_loss": -850.59,
+   "profit_factor": 0.55,
+   "max_drawdown": -56214.21,
+   "avg_points": 3.43,
+   "reasons": {
+    "POINTS_LOCK": 373,
+    "SL_INITIAL": 4,
+    "SL_MAX_RISK": 2,
+    "SL_POINTS": 98,
+    "TREND_EXIT": 1
+   }
+  },
+  "RUNNER": {
+   "trades": 378,
+   "wins": 187,
+   "losses": 191,
+   "win_rate": 49.5,
+   "net_pnl": 171604.62,
+   "avg_pnl": 453.98,
+   "avg_win": 2992.66,
+   "avg_loss": -2031.53,
+   "profit_factor": 1.44,
+   "max_drawdown": -34235.76,
+   "avg_points": 30.91,
+   "reasons": {
+    "POINTS_LOCK": 114,
+    "SL_POINTS": 108,
+    "TIME_EXIT": 156
+   }
+  }
+ },
+ "notes": [
+  "Futures volume / OI (order flow, OI layers) exist only for the last ~3 months: Angel One keeps no history of expired contracts",
+  "OI_PCR is not replayable: Angel One serves no past option chains",
+  "EMA_PULLBACK and EMA_ORB stay off: no setting kept them above profit factor 1",
+  "Lots: 'auto' = the bot decides 1-3 per trade on its stop and the account balance (1 % risk of a Rs 5,00,000 balance, 30 % capital cap); '2' / '3' ask for that many with the same risk limits, so a wide stop still gets fewer. Win rate is the same at every lot size.",
+  "Entry cutoffs: ORB 14:30, SMART 14:00 (was 13:00), others the session's 14:00.",
+  "Profit lock Rs 200 a lot, smart lock keeping 40 % rising to 80 % at 6x (Settings > Profit lock) is on in these results.",
+  "RUNNER (trend-day runner) is off by default: 378 trades, 49.5 % winners, PF 1.44, +Rs 1,71,605 a lot; max drawdown Rs 36,426 a lot. Its premium is modelled over hours, so trust it less than the scalps.",
+  "Price action at support / resistance: a bounce off a level that held adds to the score (on); the rejection veto is off (the room veto already keeps trades off levels ahead)."
+ ],
+ "combined": {
+  "auto": {
+   "trades": 286,
+   "win_rate": 80.4,
+   "profit_factor": 1.7,
+   "net_pnl": 61000.06,
+   "max_drawdown": -19055.97,
+   "lots_used": {
+    "1": 52,
+    "2": 105,
+    "3": 129
+   },
+   "balance_end": 561000.06
+  },
+  "1": {
+   "trades": 286,
+   "win_rate": 80.4,
+   "profit_factor": 1.51,
+   "net_pnl": 21946.41,
+   "max_drawdown": -7085.49,
+   "lots_used": {
+    "1": 286,
+    "2": 0,
+    "3": 0
+   },
+   "balance_end": 521946.41
+  },
+  "2": {
+   "trades": 286,
+   "win_rate": 80.4,
+   "profit_factor": 1.6,
+   "net_pnl": 45184.35,
+   "max_drawdown": -13840.46,
+   "lots_used": {
+    "1": 52,
+    "2": 234,
+    "3": 0
+   },
+   "balance_end": 545184.35
+  },
+  "3": {
+   "trades": 286,
+   "win_rate": 80.4,
+   "profit_factor": 1.7,
+   "net_pnl": 61000.06,
+   "max_drawdown": -19055.97,
+   "lots_used": {
+    "1": 52,
+    "2": 105,
+    "3": 129
+   },
+   "balance_end": 561000.06
+  }
+ },
+ "capital": 500000
+}

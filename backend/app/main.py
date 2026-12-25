@@ -27,10 +27,10 @@ _fh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(messag
 logging.getLogger().addHandler(_fh)
 log = logging.getLogger("backend")
 
-from app import exits, lorentzian, research, skills  # noqa: E402
+from app import exits, intel, lorentzian, paper, replay, research, skills  # noqa: E402
 from app.engine import EngineError, engine, protect_cfg  # noqa: E402
 from app.sp import smart  # noqa: E402
-from app.strategies import INDICES, STOP_METHODS, STRATEGIES, ZERO_OK, strategy_cfg  # noqa: E402
+from app.strategies import INDICES, STOP_METHODS, STRATEGIES, TREND_FILTERS, ZERO_OK, strategy_cfg  # noqa: E402
 
 sio = socketio.AsyncServer(async_mode="asgi", cors_allowed_origins=config.CORS_ORIGINS)
 PUSH_SEC = 2
@@ -157,7 +157,8 @@ class Account(BaseModel):
     max_daily_loss_pct: Optional[float] = Field(None, gt=0, le=50)
     max_trades_per_day: Optional[int] = Field(None, ge=1, le=50)
     max_consecutive_losses: Optional[int] = Field(None, ge=1, le=50)
-    max_lots_per_trade: Optional[int] = Field(None, ge=1, le=2)      # in-budget's HARD_MAX_LOTS is 2
+    max_lots_per_trade: Optional[int] = Field(None, ge=1, le=3)      # in-budget's HARD_MAX_LOTS is 3
+    lot_mode: Optional[str] = Field(None, pattern=r"^(auto|fixed)$")  # auto: the bot decides 1..max (app/lots.py)
     max_capital_per_trade_pct: Optional[float] = Field(None, gt=0, le=100)
 
 
@@ -173,6 +174,11 @@ class Session(BaseModel):
 
 class Exit(BaseModel):
     max_premium_loss_pct: Optional[float] = Field(None, gt=0, lt=100)
+    # the rupee profit lock (paper.profit_lock_cfg): 0 turns it off
+    profit_lock_rs_per_lot: Optional[float] = Field(None, ge=0, le=100000)
+    profit_lock_keep_pct: Optional[float] = Field(None, ge=10, le=95)
+    profit_lock_keep_max_pct: Optional[float] = Field(None, ge=10, le=95)   # the ladder's top (= keep_pct: flat)
+    profit_lock_ramp_x: Optional[float] = Field(None, ge=1.5, le=20)        # ... reached at this x the lock
     # profit protection on the premium (engine.PROTECT_DEFAULTS); a trigger of 0 turns that stage off
     protect_enabled: Optional[bool] = None
     protect_peak: Optional[str] = Field(None, pattern=r"^(high|close)$")
@@ -275,17 +281,42 @@ class SettingsIn(BaseModel):
     exits: Optional[Exits] = None
     paper: Optional[Paper] = None
     strategies: Optional[Dict[str, Dict[str, object]]] = None
+    intel: Optional[Dict[str, object]] = None
+
+
+def clean_intel(vals):
+    """intel settings checked against intel.DEFAULTS' types: 422 on anything unknown or out of range."""
+    clean = {}
+    for k, v in (vals or {}).items():
+        if k not in intel.DEFAULTS:
+            raise HTTPException(422, "intel has no setting %s" % k)
+        want = type(intel.DEFAULTS[k])
+        if want is bool and isinstance(v, str):
+            v = v.strip().lower() in ("true", "1")
+        try:
+            v = want(v) if want is not bool else bool(v)
+        except (TypeError, ValueError):
+            raise HTTPException(422, "intel.%s must be %s" % (k, want.__name__))
+        if want in (int, float) and (v < 0 if k in intel.ZERO_OK else v <= 0):
+            raise HTTPException(422, "intel.%s must be %s 0" % (k, "at least" if k in intel.ZERO_OK else "above"))
+        if k in ("min_score", "confirm_min_score") and v > 100:
+            raise HTTPException(422, "intel.%s is a score out of 100" % k)
+        if k in ("start", "last_entry") and not re.match(HHMM, v):
+            raise HTTPException(422, "intel.%s must be HH:MM" % k)
+        clean[k] = v
+    return clean
 
 
 def settings_view(cfg):
     x = cfg.get("exits") or {}
     return {"account": cfg.get("account") or {}, "session": cfg.get("session") or {},
-            "exit": {**(cfg.get("exit") or {}), **protect_cfg(cfg)},
+            "exit": {**paper.PROFIT_LOCK_DEFAULTS, **(cfg.get("exit") or {}), **protect_cfg(cfg)},
             "exits": {**exits.settings(cfg), "per_strategy": x.get("per_strategy") or {},
                       "lot_size": x.get("lot_size") or {}},
             "paper": {"auto_execute": True, "demo_mode": False, "symbols": ["NIFTY", "SENSEX", "BANKNIFTY"],
                       **(cfg.get("paper") or {})},
-            "strategies": {k: {"name": v["name"], **strategy_cfg(cfg, k)} for k, v in STRATEGIES.items()}}
+            "strategies": {k: {"name": v["name"], **strategy_cfg(cfg, k)} for k, v in STRATEGIES.items()},
+            "intel": intel.settings(cfg)}
 
 
 def merge_exits(x, sent):
@@ -333,8 +364,12 @@ def clean_strategy(key, vals):
             raise HTTPException(422, "%s.%s must be %s 0" % (key, k, "at least" if k in ZERO_OK else "above"))
         if k == "stop_method" and v not in STOP_METHODS:
             raise HTTPException(422, "%s.stop_method must be one of %s" % (key, ", ".join(STOP_METHODS)))
-        if k == "start_after" and not re.match(HHMM, v):
+        if k == "entry_end" and v and not re.match(HHMM, v):
+            raise HTTPException(422, "%s.entry_end must be HH:MM or empty" % key)
+        if k in ("start_after", "entry_start") and not re.match(HHMM, v):
             raise HTTPException(422, "%s.start_after must be HH:MM" % key)
+        if k == "trend_filter" and v not in TREND_FILTERS:
+            raise HTTPException(422, "%s.trend_filter must be one of %s" % (key, ", ".join(TREND_FILTERS)))
         if k == "stop_rule" and v not in ("or-mid", "or-opposite"):
             raise HTTPException(422, "%s.stop_rule must be or-mid or or-opposite" % key)
         if key == "LORENTZIAN" and k in lorentzian.CHOICES:
@@ -377,6 +412,8 @@ async def post_settings(body: SettingsIn):
         for key, vals in (body.strategies or {}).items():
             clean = clean_strategy(key, vals)
             cfg.setdefault("strategies", {})[key] = {**(cfg["strategies"].get(key) or {}), **clean}
+        if body.intel is not None:
+            cfg["intel"] = {**(cfg.get("intel") or {}), **clean_intel(body.intel)}
         lc = strategy_cfg(cfg, "LORENTZIAN")
         if int(lc["kernel_lag"]) >= int(lc["kernel_lookback"]):
             raise HTTPException(422, "LORENTZIAN.kernel_lag must be below kernel_lookback (the Gaussian kernel's "
@@ -531,3 +568,121 @@ async def backtest_sweep(body: SweepIn):
                                        body.assumed_premium, body.option_slippage_pct, body.stop_slippage_r)
     except EngineError as e:
         raise HTTPException(409, str(e))
+
+
+# ---------------------------------------------------------------- intelligence, Replay and the Accuracy Lab
+
+@api.get("/api/v1/intel")
+async def intel_view():
+    """The live intelligence of every index: pre-market, timeframes, order flow, OI, the current decision."""
+    return research.finite(dict(engine.intel))
+
+
+class ReplayIn(BaseModel):
+    date: str = Field(..., pattern=r"^\d{4}-\d{2}-\d{2}$")
+    symbols: List[str] = Field(default_factory=lambda: ["NIFTY"])
+    strategies: Optional[List[str]] = None
+    speed: int = Field(5, ge=0, le=600)
+    lots: int = Field(0, ge=0, le=3)                                    # 0 = the bot decides
+
+    @field_validator("symbols")
+    @classmethod
+    def known_symbols(cls, v):
+        v = [s.upper() for s in v]
+        if not v or any(s not in INDICES for s in v):
+            raise ValueError("symbols must be a non-empty subset of NIFTY, SENSEX, BANKNIFTY")
+        return v
+
+    @field_validator("strategies")
+    @classmethod
+    def known_strats(cls, v):
+        if v is not None and any(k not in STRATEGIES for k in v):
+            raise ValueError("unknown strategy in %s" % v)
+        return v
+
+
+class ReplayControl(BaseModel):
+    action: str = Field(..., pattern=r"^(pause|resume|step|speed|stop)$")
+    speed: Optional[int] = Field(None, ge=0, le=600)
+
+
+@api.post("/api/v1/replay/start")
+async def replay_start(body: ReplayIn):
+    """Replays body.date minute by minute (Angel One data only), simulated paper trades kept apart from live ones."""
+    if body.date >= smart.now_ist().date().isoformat():
+        raise HTTPException(422, "replay a past trading day (today's session is the live one)")
+    engine.replay.start(body.date, body.symbols, body.strategies, body.speed, body.lots)
+    return engine.replay.state(False)
+
+
+@api.post("/api/v1/replay/control")
+async def replay_control(body: ReplayControl):
+    return research.finite(engine.replay.control(body.action, body.speed))
+
+
+@api.get("/api/v1/replay/state")
+async def replay_state(bars: bool = True):
+    return research.finite(engine.replay.state(bars))
+
+
+class LabIn(BaseModel):
+    days: int = Field(20, ge=3, le=250)
+    lots: List[int] = Field(default_factory=lambda: [0, 1, 2, 3])       # 0 = the bot decides
+    symbols: List[str] = Field(default_factory=lambda: ["NIFTY", "BANKNIFTY", "SENSEX"])
+    optimize: bool = False
+    end: Optional[str] = Field(None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+
+    @field_validator("symbols")
+    @classmethod
+    def known_symbols(cls, v):
+        v = [s.upper() for s in v]
+        if not v or any(s not in INDICES for s in v):
+            raise ValueError("symbols must be a non-empty subset of NIFTY, SENSEX, BANKNIFTY")
+        return v
+
+
+@api.post("/api/v1/lab/start")
+async def lab_start(body: LabIn):
+    """Every enabled strategy replayed over the last N trading days: accuracy per strategy; optimize=true also runs
+    the SMART / points-lock grid (chosen on the first 60 % of the days, reported on the rest)."""
+    try:
+        if not body.lots or any(n not in (0, 1, 2, 3) for n in body.lots):
+            raise HTTPException(422, "lots: 0 (the bot decides), 1, 2 or 3")
+        engine.lab.start(body.days, body.symbols, body.optimize, body.end, body.lots)
+    except smart.SmartError as e:
+        raise HTTPException(409, str(e))
+    return engine.lab.job
+
+
+@api.get("/api/v1/lab")
+async def lab_status():
+    return research.finite(engine.lab.job)
+
+
+@api.get("/api/v1/account")
+async def account():
+    """The paper account: capital + every closed trade's net P&L (balance), the premium in open trades, free cash,
+    and the lot settings."""
+    cfg = smart.load_config(config.TRADER_DIR)
+    from app import lots as lotsmod
+    out = await run_in_threadpool(engine.account, cfg)
+    return dict(out, max_lots=lotsmod.user_max(cfg), lot_mode=lotsmod.mode(cfg))
+
+
+@api.get("/api/v1/lab/benchmark")
+async def lab_benchmark():
+    """The one-year Angel One replay the shipped defaults were chosen on (app/benchmark.json)."""
+    got = smart.read_json(os.path.join(os.path.dirname(__file__), "benchmark.json"))
+    if got is None:
+        raise HTTPException(404, "no benchmark file")
+    return got
+
+
+@api.post("/api/v1/lab/apply")
+async def lab_apply():
+    """Saves each strategy's setting the optimizer chose (on the train days, with a profit) to its settings."""
+    res = (engine.lab.job or {}).get("result") or {}
+    chosen = (res.get("optimizer") or {}).get("chosen")
+    if not chosen:
+        raise HTTPException(409, "no optimizer result with a chosen setting")
+    return await post_settings(SettingsIn(strategies=chosen))

@@ -15,6 +15,7 @@ import unittest
 from unittest import mock
 
 from app import paper, strategies as strat
+from app import engine as engine_mod
 from app.engine import Engine, EngineError, last_closed_bar, phase
 from app.sp import smart
 from app.store import Store
@@ -122,17 +123,22 @@ class GateTest(unittest.TestCase):
         self.assertEqual(paper.gate(SIG, at("13:55", 4), CFG, ctx()), ("EXECUTE", None))
 
     def test_after_cutoff_is_recorded_not_traded(self):
-        sig = dict(SIG, bar_start_ist="13:55", bar_close_ist="14:00")
-        status, why = paper.gate(sig, at("14:00", 3), CFG, ctx())
+        lc = ctx(s=strat.strategy_cfg(CFG, "LORENTZIAN"))                     # the session's 14:00 cutoff
+        sig = dict(SIG, strategy="LORENTZIAN", bar_start_ist="13:55", bar_close_ist="14:00")
+        status, why = paper.gate(sig, at("14:00", 3), CFG, lc)
         self.assertEqual(status, "ENTRY_CUTOFF")
         self.assertIn("14:00", why)
-        status, _ = paper.gate(dict(SIG, bar_start_ist="14:25", bar_close_ist="14:30"), at("14:30", 2), CFG, ctx())
+        # ORB has its own 14:30 cutoff (one-year replay): 14:00 trades, 14:30 does not
+        self.assertEqual(paper.gate(dict(SIG, bar_start_ist="13:55", bar_close_ist="14:00"), at("14:00", 3), CFG, ctx())[0],
+                         "EXECUTE")
+        status, why = paper.gate(dict(SIG, bar_start_ist="14:25", bar_close_ist="14:30"), at("14:30", 2), CFG, ctx())
         self.assertEqual(status, "ENTRY_CUTOFF")
+        self.assertIn("14:30", why)
 
     def test_stale_signals(self):
         self.assertEqual(paper.gate(SIG, at("13:59", 0), CFG, ctx())[0], "REJECTED")        # closed 13:55, 4 min ago
-        late = dict(SIG, bar_close_ist="14:10")
-        self.assertEqual(paper.gate(late, at("14:20"), CFG, ctx())[0], "ENTRY_CUTOFF")
+        late = dict(SIG, bar_close_ist="14:30")
+        self.assertEqual(paper.gate(late, at("14:40"), CFG, ctx())[0], "ENTRY_CUTOFF")
 
     def test_a_stale_signal_says_why_it_was_seen_late(self):
         started_after = ctx(engine_started_ist=at("13:58", 30).isoformat())
@@ -335,9 +341,43 @@ class SimulatedDayTest(unittest.TestCase):
         self.assertEqual(e2.store.stats(DAY, ["ORB"])["ORB"]["completed"], 2)
         e2.store.db.close()
 
+    def test_rupee_profit_lock(self):
+        d = paper.profit_lock_cfg({})
+        self.assertEqual((d["profit_lock_rs_per_lot"], d["profit_lock_keep_pct"], d["profit_lock_keep_max_pct"],
+                          d["profit_lock_ramp_x"]), (200.0, 40.0, 80.0, 6.0))
+        self.assertIsNone(paper.profit_floor(190, d))
+        self.assertEqual(paper.profit_floor(200, d), 80.0)                  # 40 % at the lock
+        self.assertEqual(paper.profit_floor(700, d), 420.0)                 # 3.5x: 40 + 40 x 2.5 / 5 = 60 %
+        self.assertEqual(paper.profit_floor(1500, d), 1200.0)               # 6x and over: 80 %
+        x = paper.profit_lock_cfg({"exit": {"profit_lock_rs_per_lot": 500, "profit_lock_keep_pct": 50,
+                                            "profit_lock_keep_max_pct": 50}})       # flat 50 %
+        self.assertIsNone(paper.profit_floor(480, x))                       # not armed under Rs 500 a lot
+        self.assertEqual(paper.profit_floor(500, x), 250.0)
+        self.assertEqual(paper.profit_floor(1200, x), 600.0)                # keeps half the best
+        self.assertIsNone(paper.profit_floor(1200, dict(x, profit_lock_rs_per_lot=0)))
+        self.assertAlmostEqual(paper.net_per_lot(100, 110, 65, "NFO", {}), 650.0)
+        self.assertAlmostEqual(paper.bid_for_net(100, 650, 65, "NFO", {}), 110.0)
+        e = self.eng
+        cfg = dict(self.cfg, exit=dict(self.cfg.get("exit") or {}, profit_lock_rs_per_lot=500, profit_lock_keep_pct=50,
+                                       profit_lock_keep_max_pct=50))
+        self.run_at(at("13:55", 3), e.process, dict(SIG), cfg)
+        tid = e.store.open_trades()[0]["id"]
+        e.market["NIFTY"] = {"ltp": 25950.0}
+
+        def watch(hms, ltp):
+            with mock.patch.object(e, "prices", lambda tb, now: {"999": (ltp, "feed", 0.1)}):
+                self.run_at(at(hms[:5], int(hms[6:])), e.monitor, at(hms[:5], int(hms[6:])), cfg)
+            return e.store.trade(tid)
+        self.assertEqual(watch("13:56:10", 175.0)["status"], "OPEN")      # about Rs 1,500 a lot: armed
+        self.assertEqual(watch("13:56:20", 168.0)["status"], "OPEN")      # still above half the best
+        t = watch("13:56:30", 160.0)                                       # under half the best: out
+        self.assertEqual((t["status"], t["exit_reason"]), ("CLOSED", "PROFIT_LOCK"))
+        self.assertGreater(t["net_pnl"], 0)
+
     def test_profit_protection_halves_the_risk_then_moves_to_break_even(self):
         # 2026-12-01 NIFTY PE: +1.19R by 10:31, then all the way down to the 30% premium stop (-Rs 14,733)
         e = self.eng
+        self.cfg = dict(self.cfg, exit=dict(self.cfg.get("exit") or {}, profit_lock_rs_per_lot=0))  # the rupee lock off
         self.run_at(at("13:55", 3), e.process, dict(SIG), self.cfg)        # long 150.50, premium stop 105.35: R 45.15
         tid = e.store.open_trades()[0]["id"]
         st = smart.TickStore(smart.trader_paths(self.dir)["db"])
@@ -402,14 +442,29 @@ class SimulatedDayTest(unittest.TestCase):
         self.assertEqual((t["status"], t["exit_reason"]), ("CLOSED", "SL_PROTECT"))   # under the entry: a stop-loss
         st.close()
 
-    def test_never_more_than_2_lots_however_big_the_account(self):
-        # 2026-12-01 opened 13 and 15 lots: 3% of capital / a cheap premium. Lots, not units: 2 x 65 = 130
+    def test_auto_lots_follow_the_risk_on_the_balance(self):
+        # the bot decides: 1 % of a 1,00,000 balance (1,000) fits one lot of this trade's risk, not the max of 3
         e = self.eng
         cfg = dict(self.cfg, account=dict(self.cfg["account"], capital_inr=5000000, risk_per_trade_pct=3,
-                                          max_capital_per_trade_pct=40, max_lots_per_trade=9))
+                                          max_capital_per_trade_pct=40, max_lots_per_trade=3))
         self.run_at(at("13:55", 3), e.process, dict(SIG), cfg)
         t = e.store.open_trades()[0]
-        self.assertEqual((t["lots"], t["quantity"], t["order_qtys"]), (2, 130, [130]))
+        meta = e.store.signal(SIG["id"])["meta"]
+        self.assertEqual((t["lots"], meta["lots_wanted"], meta["account"]["balance"]), (3, 3, 5000000.0))
+        e.store.close_trade(t["id"], t["entry_price"], t["entry_time"], "TEST", -4900000.0, 0.0, -4900000.0)
+        acct = e.account(cfg)
+        self.assertEqual((acct["balance"], acct["free_cash"]), (100000.0, 100000.0))     # 50,00,000 - 49,00,000
+        small = engine_mod.lot_cfg(cfg, 3, acct["balance"])                    # the money limits use the balance
+        self.assertEqual(small["account"]["capital_inr"], 100000.0)
+
+    def test_never_more_than_3_lots_however_big_the_account(self):
+        # 2026-12-01 opened 13 and 15 lots: 3% of capital / a cheap premium. Lots, not units: 3 x 65 = 195
+        e = self.eng
+        cfg = dict(self.cfg, account=dict(self.cfg["account"], capital_inr=5000000, risk_per_trade_pct=3,
+                                          max_capital_per_trade_pct=40, max_lots_per_trade=9, lot_mode="fixed"))
+        self.run_at(at("13:55", 3), e.process, dict(SIG), cfg)
+        t = e.store.open_trades()[0]
+        self.assertEqual((t["lots"], t["quantity"], t["order_qtys"]), (3, 195, [195]))
         meta = e.store.signal(SIG["id"])["meta"]
         self.assertEqual(meta["sized_by"], "lot cap")
         self.assertGreater(meta["lot_limits"]["max loss"], 20)                   # what the risk rule alone allowed

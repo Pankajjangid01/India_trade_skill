@@ -1,4 +1,4 @@
-import { BarChart3, Brain, FlaskConical, Monitor, Settings as SettingsIcon, TrendingUp, Wrench } from "lucide-react";
+import { BarChart3, BookOpen, Brain, FlaskConical, History, Monitor, Settings as SettingsIcon, Sparkles, Target, TrendingUp, Wrench } from "lucide-react";
 import { NavLink, Outlet } from "react-router-dom";
 import { token } from "../services/api";
 import { useTraderStore } from "../store/useTraderStore";
@@ -23,7 +23,7 @@ export const Navbar = () => {
     <nav className="fixed top-0 left-0 right-0 h-16 bg-white border-b border-slate-200 z-50 flex items-center justify-between px-6">
       <div>
         <h1 className="font-bold text-slate-900 text-lg">Indian Day Trader</h1>
-        <p className="text-xs text-slate-500">ORB + EMA Pullback • Paper trading only</p>
+        <p className="text-xs text-slate-500">Smart Intelligence + 5 strategies • Paper trading only</p>
       </div>
       <div className="flex items-center gap-2">
         <Pill ok={backendOk} label={backendOk ? "Backend connected" : "Backend offline"} />
@@ -59,12 +59,16 @@ export const Navbar = () => {
 
 const NAV = [
   { to: "/", label: "Dashboard", icon: BarChart3 },
+  { to: "/intel", label: "Smart Intelligence", icon: Sparkles },
+  { to: "/replay", label: "Replay", icon: History },
+  { to: "/lab", label: "Accuracy Lab", icon: Target },
   { to: "/signals", label: "Signals", icon: Monitor },
   { to: "/positions", label: "Trades", icon: TrendingUp },
   { to: "/lorentzian", label: "Lorentzian ML", icon: Brain },
   { to: "/backtest", label: "Backtest", icon: FlaskConical },
   { to: "/skills", label: "Skills", icon: Wrench },
   { to: "/settings", label: "Settings", icon: SettingsIcon },
+  { to: "/guide", label: "Guide & help", icon: BookOpen },
 ];
 
 export const Layout = () => {

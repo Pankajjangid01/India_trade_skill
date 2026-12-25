@@ -237,7 +237,7 @@ class ModelTest(unittest.TestCase):
         risk = sigs[0]["entry_underlying"] - sigs[0]["stop_underlying"]
         self.assertTrue(0.0005 * 25000 - 0.1 <= risk <= 0.006 * 25100)
         self.assertEqual(sigs[0]["lorentzian"]["prediction"], 5.0)
-        cfg = {"strategies": {"LORENTZIAN": dict(OFF, enabled=True)}, "paper": {}}
+        cfg = {"strategies": {"LORENTZIAN": dict(OFF, enabled=True, symbols="NIFTY")}, "paper": {}}
         self.assertEqual([x["strategy"] for x in S.evaluate(cfg, "NIFTY", DAY, None, [], lc=recs)
                           if x["strategy"] == "LORENTZIAN"], ["LORENTZIAN"])
         self.assertFalse([x for x in S.evaluate(cfg, "SENSEX", DAY, None, [], lc=recs) if x["strategy"] == "LORENTZIAN"])
@@ -559,7 +559,7 @@ class SettingsTest(unittest.TestCase):
         d = S.strategy_cfg({}, "LORENTZIAN")
         self.assertEqual((d["enabled"], d["neighbors_count"], d["max_bars_back"], d["feature_count"], d["source"],
                           d["regime_threshold"], d["use_volume_filter"], d["min_rvol"], d["use_rvol_feature"]),
-                         (False, 16, 1000, 5, "hlc3", -0.1, False, 1.2, True))
+                         (True, 16, 1000, 5, "hlc3", -0.1, False, 1.2, True))
         # saved settings always win over the defaults: a user's own choice is never replaced by a new default
         mine = {"neighbors_count": 8, "max_bars_back": 2000, "use_volume_filter": True, "use_rvol_feature": False}
         d = S.strategy_cfg({"strategies": {"LORENTZIAN": mine}}, "LORENTZIAN")

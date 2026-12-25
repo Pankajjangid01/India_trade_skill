@@ -57,4 +57,15 @@ export const api = {
   lcBacktestStart: (symbol: string, days: number) => call<any>("POST", "/lorentzian/backtest", { symbol, days }),
   lcBacktest: () => call<any>("GET", "/lorentzian/backtest"),
   sweep: (body: Record<string, unknown>) => call<any>("POST", "/backtest/sweep", body),
+  intel: () => call<any>("GET", "/intel"),
+  replayStart: (body: { date: string; symbols: string[]; strategies?: string[] | null; speed: number; lots?: number }) =>
+    call<any>("POST", "/replay/start", body),
+  replayControl: (action: string, speed?: number) => call<any>("POST", "/replay/control", { action, speed }),
+  replayState: (bars = true) => call<any>("GET", `/replay/state?bars=${bars}`),
+  labStart: (body: { days: number; symbols: string[]; optimize: boolean; end?: string | null; lots?: number[] }) =>
+    call<any>("POST", "/lab/start", body),
+  lab: () => call<any>("GET", "/lab"),
+  labApply: () => call<any>("POST", "/lab/apply"),
+  labBenchmark: () => call<any>("GET", "/lab/benchmark"),
+  account: () => call<any>("GET", "/account"),
 };

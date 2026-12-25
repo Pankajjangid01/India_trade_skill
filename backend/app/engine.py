@@ -31,7 +31,7 @@ import threading
 import time
 from decimal import Decimal
 
-from app import compare, config, exits, lorentzian, paper, research, skills, timemachine
+from app import compare, config, exits, intel, lorentzian, lots as lotsmod, paper, replay, research, skills, timemachine
 from app import strategies as strat
 from app.sp import FEED_SCRIPT, chain, exitplan, firstrun, risk, size, smart, tm
 from app.store import Store
@@ -67,6 +67,14 @@ FRESH_WAIT_SEC = 5          # in-risk's stale-data check: wait this long for fre
 DEFAULT_SYMBOLS = ["NIFTY", "SENSEX", "BANKNIFTY"]
 SKILL_IO = threading.Lock()  # contextlib.redirect_stdout is process-wide: one in-process skill call at a time
 
+
+
+def lot_cfg(cfg, want, bal):
+    """cfg for in-budget's size(): the lots the bot wants as the lot cap, the money limits on the current balance."""
+    acct = dict(cfg.get("account") or {}, max_lots_per_trade=want)
+    if bal and bal > 0:
+        acct["capital_inr"] = round(bal, 2)
+    return dict(cfg, account=acct)
 
 class EngineError(Exception):
     pass
@@ -247,6 +255,13 @@ class Engine:
         self.background, self.news_day, self.next_alerts = skills.Background(), None, 0.0        # in-timemachine: the rolling window store, verdicts by day
         self.against, self.atr_seen = {}, {}            # exit mode "atr": {trade: {bar: opposite}}, {trade: last run}
         self.exit_cfg = {}                              # {trade: the exits.settings it entered with}
+        # app/intel.py: {symbol: context view}, the minute last decided, the inputs fetched once a day,
+        # the best index price of each open trade since entry (the points lock)
+        self.intel, self.intel_ctx, self.intel_min, self.intel_in, self.und_best = {}, {}, {}, {}, {}
+        self.rs_peak, self.rs_charges = {}, None             # the rupee profit lock: {trade id: best net a lot}
+        self.intel_lc = {}                              # {symbol: LORENTZIAN's records today}
+        self.hist_rows = (None, None)                   # (day, master rows) for Replay / the Accuracy Lab
+        self.replay, self.lab = replay.Player(self), replay.Lab(self)
         self.status = {"phase": None, "phase_reason": None, "last_cycle_ist": None, "last_error": None,
                        "errors": 0, "started_at": None, "cycles": 0}
         self.angel = {"logged_in": False, "session_date": None, "last_ok_ist": None, "last_error": None}
@@ -337,6 +352,12 @@ class Engine:
         self.update_market(now, cfg)
         self.monitor(now, cfg)
         self.scheduled_skills(now, cfg)
+        if ph in ("pre_open", "open"):
+            try:
+                self.intelligence(now, cfg, ph)
+            except Exception as e:                      # never blocks the strategies or the exits
+                log.exception("intelligence failed")
+                self.status["last_error"] = "intelligence: %s: %s" % (type(e).__name__, str(e)[:200])
         if ph == "open":
             self.scan(now, cfg)
         if ph == "post_close" and self.paths_day != self.day:
@@ -483,6 +504,7 @@ class Engine:
         if self.day != day:
             self.prev_bars, self.prev_close, self.last_eval, self.next_eval = {}, {}, {}, {}
             self.tm_cache, self.bars, self.oi, self.lc = {}, {}, {}, {}
+            self.intel, self.intel_ctx, self.intel_min, self.intel_in = {}, {}, {}, {}
         self.day, self.facts = day, facts
         log.info("instrument master loaded for %s: %s", day,
                  ", ".join("%s token %s" % (s, f["token"]) for s, f in facts.items()))
@@ -502,7 +524,12 @@ class Engine:
         if lc["enabled"]:                                 # the futures' volume, bar by bar, for LORENTZIAN
             items += [{"segment": f["fut"]["segment"], "token": f["fut"]["token"], "mode": "quote"}
                       for s, f in self.facts.items() if s in strat.oi_symbols(lc) and f.get("fut")]
-        key = sorted((i["segment"], i["token"]) for i in items)
+        sm = strat.strategy_cfg(cfg, "SMART")
+        if sm["enabled"]:                                 # SMART's order flow and OI: the futures, SnapQuote
+            items += [{"segment": f["fut"]["segment"], "token": f["fut"]["token"], "mode": "snapquote"}
+                      for s, f in self.facts.items() if s in strat.oi_symbols(sm) and f.get("fut")]
+            items = list({(i["segment"], i["token"]): i for i in items}.values())
+        key = sorted((i["segment"], i["token"], i["mode"]) for i in items)
         if key != self.subscribed:
             smart.subscribe(self.trader, "engine", items)
             self.subscribed = key
@@ -577,7 +604,10 @@ class Engine:
             opt = px.get(t["token"], (None,))[0]
             und = (self.market.get(t["symbol"]) or {}).get("ltp")
             self.store.mark(t["id"], opt, now.isoformat() if opt else None, und)
-            if t.get("exit_mode") == "atr":
+            if t["strategy"] == "RUNNER":
+                # its own index stop and trail (intel_exit) and the flat-by time only: no premium / ATR / rupee exits
+                reason = paper.exit_reason(t, None, None, hm)
+            elif t.get("exit_mode") == "atr":
                 # exits.py on the premium's closed candles; intra-candle only the emergency backstop and flat-by
                 x = self.trade_exits(t, cfg)
                 floor = exits.emergency_stop(t["entry_price"], x.get("emergency_pct") or
@@ -595,6 +625,10 @@ class Engine:
                     reason = "PROTECT" if t["stop_premium"] >= t["entry_price"] else "SL_PROTECT"
                 if not reason and paper.no_progress(t, self.bars.get(t["symbol"]), now):
                     reason = "NO_PROGRESS"
+            if not reason:
+                reason = self.intel_exit(t, und, cfg)
+            if not reason and t["strategy"] != "RUNNER":
+                reason = self.profit_lock(t, opt, cfg)
             if not reason and hm >= "15:30":
                 reason = "TIME_EXIT"
             if not reason:
@@ -829,6 +863,7 @@ class Engine:
             m["hybrid"] = self.hybrid_state(s, prev, bars, cfg)
             m["oi_pcr"] = self.oi_state(s, bars, oi, cfg, range_end)
             lc = self.lc_records(s, bars, now, cfg)
+            self.intel_lc[s] = lc                           # the intelligence's ML layer
             # LORENTZIAN's volume is the futures bar: waited for as the index bar is (the backtest always has it),
             # else its entry is decided without it, or confirmed only at the next bar's scan and rejected as stale
             lc_wait = self.lc_volume_missing(s, lc, expected, now, cfg)
@@ -1202,6 +1237,142 @@ class Engine:
             log.exception("Lorentzian backtest failed")
             job.update(status="error", error="%s: %s" % (type(e).__name__, str(e)[:400]))
 
+    # ------------------------------------------------------------ app/intel.py: the intelligence
+    def intel_inputs(self, sym, now):
+        """What the intelligence reads once a day: the previous day's 1-minute index bars, ~30 daily candles,
+        India VIX (previous close). Fetched through the candle cache; retried while missing."""
+        x = self.intel_in.get(sym)
+        if x and (x["prev1"] or time.time() < x["retry"]):
+            return x
+        cal = smart.read_json(self.p["calendar"], {}) or {}
+        f = self.facts[sym]
+        prev = smart.previous_trading_day(now.date(), cal)
+        got, _ = smart.candles(self.client, self.p["cache"], f["segment"], f["token"], "ONE_MINUTE", prev, prev, now)
+        prev1 = replay._rows_to_bars(got.get(prev.isoformat()))
+        dg, _ = smart.candles(self.client, self.p["cache"], f["segment"], f["token"], "ONE_DAY",
+                              now.date() - datetime.timedelta(days=45), prev, now)
+        daily = [{"date": k, "open": r[1], "high": r[2], "low": r[3], "close": r[4]} for k in sorted(dg) for r in dg[k]]
+        vix = (x or {}).get("vix")
+        if vix is None:
+            tok = next((str(r["token"]) for r in self.master_rows or [] if "VIX" in str(r.get("name") or "").upper()),
+                       None) or "99926017"
+            vg, _ = smart.candles(self.client, self.p["cache"], "NSE", tok, "ONE_DAY",
+                                  now.date() - datetime.timedelta(days=10), prev, now)
+            rows = [r for k in sorted(vg) for r in vg[k]]
+            vix = {"prev_close": rows[-1][4], "last": rows[-1][4], "token": tok} if rows else None
+        self.intel_in[sym] = x = {"prev1": prev1, "daily": daily[-30:], "vix": vix, "retry": time.time() + 120}
+        return x
+
+    def intelligence(self, now, cfg, ph):
+        """Once per closed 1-minute bar (and once a minute in pre-open): the context of every index, SMART's
+        decision, and the view the Intelligence page shows. Signals go through process() like any strategy's."""
+        isx, sm = intel.settings(cfg), strat.strategy_cfg(cfg, "SMART")
+        m = now.hour * 60 + now.minute
+        for sym in [x for x in self.symbols(cfg) if x in self.facts]:
+            if self.intel_min.get(sym) == m:
+                continue
+            self.intel_min[sym] = m
+            inp = self.intel_inputs(sym, now)
+            ltp = (self.market.get(sym) or {}).get("ltp")
+            if ph == "pre_open":
+                pre = intel.premarket(sym, inp["daily"], ltp, inp["vix"], isx)
+                self.intel[sym] = {"symbol": sym, "now": intel.hm(m), "ready": False, "premarket": pre,
+                                   "why_not": "pre-open: the bias is from the previous sessions and the indicative "
+                                              "price; no trade before %s" % isx["start"]}
+                continue
+            f = self.facts[sym]
+            d = smart.day_bars(self.trader, f["segment"], f["token"], 1, now, self.client, stale_ms=FEED_STALE_MS)
+            b1 = d["bars"]
+            fut, book = [], None
+            if f.get("fut"):
+                anchor = int(now.replace(hour=9, minute=15, second=0, microsecond=0).timestamp() * 1000)
+                clock = smart.exchange_clock(self.p["db"])
+                if clock:
+                    fut = [{"start_ist": datetime.datetime.fromtimestamp(r[0] / 1000, smart.IST).strftime("%H:%M"),
+                            "open": r[1], "high": r[2], "low": r[3], "close": r[4], "volume": r[5], "oi": r[6]}
+                           for r in smart.read_bars(self.p["db"], f["fut"]["token"], 1, anchor, min(clock,
+                                                                                                   int(now.timestamp() * 1000)))]
+                    book = [((r[0] // 60000 + 330) % 1440,) + tuple(r[1:])
+                            for r in smart.read_book(self.p["db"], f["fut"]["token"], anchor)]
+            ctx = intel.context(sym, b1, inp["prev1"], inp["daily"], fut=fut, book=book, chain=self.oi.get(sym),
+                                vix=inp["vix"], lc=self.intel_lc.get(sym), s=isx, now_m=m)
+            self.intel_ctx[sym] = ctx
+            dec = None
+            if sm["enabled"] and sym in strat.oi_symbols(sm) and ctx.get("ready"):
+                recent = [{"direction": x["direction"], "m": intel.mins(x["id"].split(":")[3] + ":" + x["id"].split(":")[4])}
+                          for x in self.store.signals(self.day, 500) if x.get("strategy") == "SMART" and x["symbol"] == sym]
+                dec = intel.decide(ctx, isx, recent, self.day)
+                sig = dec.get("decision")
+                if sig and not self.store.has_signal(sig["id"]):
+                    self.process(sig, cfg)
+            v = intel.view(ctx, dec)
+            v["bars_source"], v["bars_note"] = d.get("source"), d.get("partial")
+            self.intel[sym] = v
+
+    def intel_exit(self, t, und, cfg):
+        """The points lock (every strategy) and SMART's index structure stop in exit mode "atr" (fixed mode already
+        checks the index stop): the exit reason due on this index price, or None."""
+        if und is None:
+            return None
+        isx, sign = intel.settings(cfg), 1 if t["direction"] == "bullish" else -1
+        best = self.und_best.get(t["id"], t["entry_underlying"])
+        if t["strategy"] == "SMART" and t.get("exit_mode") == "atr" and (und - t["stop_underlying"]) * sign <= 0:
+            return "SL_UNDERLYING"
+        ssx = intel.for_strategy(isx, strat.strategy_cfg(cfg, t["strategy"]))
+        ls = intel.loss_stop(t["direction"], t["entry_underlying"], t["symbol"], ssx)
+        if ls is not None and (und - ls) * sign <= 0:
+            return "SL_POINTS"
+        lk = intel.lock_stop(t["direction"], t["entry_underlying"], best, t["symbol"], ssx)
+        if lk is not None and (und - lk) * sign <= 0:
+            return "POINTS_LOCK"
+        self.und_best[t["id"]] = max(best * sign, und * sign) * sign        # after the check: decided on the next price
+        return None
+
+    def profit_lock(self, t, opt, cfg):
+        """The rupee profit lock (paper.profit_lock_cfg): "PROFIT_LOCK" once the trade's best net profit per lot has
+        reached exit.profit_lock_rs_per_lot and the profit at this price (estimated bid, after one lot's charges) is
+        back at exit.profit_lock_keep_pct % of that best; else None. The best is updated after the check."""
+        x = paper.profit_lock_cfg(cfg)
+        if x["profit_lock_rs_per_lot"] <= 0 or opt is None:
+            return None
+        inst = t.get("instrument") or {}
+        lot = int(inst.get("lot_size") or (t.get("order_qtys") or [0])[0] or 0)
+        if lot <= 0:
+            return None
+        if self.rs_charges is None:
+            self.rs_charges = smart.read_json(self.p["charges"], {}) or {}
+        bid = paper.estimated_bid(opt, self.base(t)[2], inst.get("tick_size"))
+        net = paper.net_per_lot(t["entry_price"], bid, lot, t["segment"], self.rs_charges)
+        peak = self.rs_peak.get(t["id"])
+        fl = paper.profit_floor(peak, x)
+        if fl is not None and net <= fl:
+            log.info("PROFIT LOCK %s %s: %.0f a lot, back from a best of %.0f to the %.0f it keeps", t["id"],
+                     t["tradingsymbol"], net, peak, fl)
+            return "PROFIT_LOCK"
+        self.rs_peak[t["id"]] = net if peak is None else max(peak, net)
+        return None
+
+    def history_access(self):
+        """(replay.AngelHistory, cfg, charges) for Replay and the Accuracy Lab: an Angel One session (logged in now
+        if the engine has none, any time of day) and today's master (indices, futures, options, VIX)."""
+        now = smart.now_ist()
+        with self.op:
+            if not self.ensure_client(now):
+                raise smart.SmartError("no Angel One session: %s" % (self.angel.get("last_error") or
+                                                                      "check backend/.env (ANGEL_* credentials)"))
+            day = now.date().isoformat()
+            if self.hist_rows[0] != day:
+                rows = smart.load_master(self.p["cache"], day)
+                keep = [r for r in rows if r.get("name") in DEFAULT_SYMBOLS and
+                        r.get("instrumenttype") in ("OPTIDX", "FUTIDX", "AMXIDX")
+                        or "VIX" in str(r.get("name") or "").upper() and str(r.get("exch_seg")) == "NSE"]
+                del rows
+                self.hist_rows = (day, keep)
+        cal = smart.read_json(self.p["calendar"], {}) or {}
+        cfg = smart.load_config(self.trader)
+        ch = smart.read_json(self.p["charges"], {}) or {}
+        return replay.AngelHistory(self.trader, self.client, self.hist_rows[1], cal), cfg, ch
+
     def previous_day_bars(self, s, now):
         if s not in self.prev_bars:
             cal = smart.read_json(self.p["calendar"], {}) or {}
@@ -1218,6 +1389,27 @@ class Engine:
                                   "close": r[4]} for r in rows]
             self.prev_close[s] = rows[-1][4] if rows else None
         return self.prev_bars[s]
+
+    def account(self, cfg):
+        """The paper account: capital + every closed trade's net P&L; free cash = that - the premium of open trades."""
+        cap = float((cfg.get("account") or {}).get("capital_inr") or 0)
+        realized = sum(float(t["net_pnl"] or 0) for t in self.store.trades(None, "CLOSED", limit=100000))
+        open_cost = sum(float(t["entry_price"] or 0) * int(t["quantity"] or 0) for t in self.store.open_trades())
+        return lotsmod.balance(cap, realized, open_cost)
+
+    def lot_decision(self, sig, cfg, now):
+        """(lots wanted, reasons, account): app/lots.py on the intelligence context, today's results and the balance."""
+        today = now.date().isoformat()
+        closed = sorted((t for t in self.store.trades(today, "CLOSED") if t["exit_time"]), key=lambda t: t["exit_time"])
+        streak = 0
+        for t in reversed(closed):
+            if (t["net_pnl"] or 0) > 0:
+                break
+            streak += 1
+        acct = self.account(cfg)
+        want, why = lotsmod.decide(self.intel_ctx.get(sig["symbol"]), sig["direction"], cfg, streak,
+                                   sum(t["net_pnl"] or 0 for t in closed), acct["balance"])
+        return want, why, acct
 
     def process(self, sig, cfg):
         cfg = demo_cfg(cfg)                                  # the gate and in-risk both read these limits
@@ -1244,7 +1436,20 @@ class Engine:
                "auto_execute": (cfg.get("paper") or {}).get("auto_execute", True), "s": s,
                "engine_started_ist": self.status.get("started_at")}
         status, reason = paper.gate(sig, now, cfg, ctx)
-        meta = {k: sig[k] for k in ("oi", "lorentzian") if sig.get(k)} or None   # each strategy's own evidence
+        isx = intel.for_strategy(intel.settings(cfg), s)
+        if sig["strategy"] not in ("SMART", "RUNNER") and isx["confirm_strategies"] and status in ("EXECUTE", "EXECUTABLE"):
+            ic = self.intel_ctx.get(sig["symbol"])
+            if ic and ic.get("ready"):
+                sc, layers, vetoes = intel.confirm(sig, ic, isx)
+                sig["intel"] = {"confirm_score": sc, "layers": layers, "vetoes": vetoes, "as_of": ic.get("now")}
+                if sc is not None and (sc < float(isx["confirm_min_score"]) or vetoes):
+                    status, reason = "REJECTED", "intelligence: score %.0f%s" % (
+                        sc, ("; " + "; ".join(vetoes)) if vetoes else " under %.0f" % float(isx["confirm_min_score"]))
+        if sig["strategy"] not in ("SMART", "RUNNER") and status in ("EXECUTE", "EXECUTABLE"):
+            tv = intel.trend_veto(self.intel_ctx.get(sig["symbol"]), sig["direction"], s.get("trend_filter", "off"))
+            if tv:
+                status, reason = "REJECTED", "trend filter: " + tv
+        meta = {k: sig[k] for k in ("oi", "lorentzian", "intel") if sig.get(k)} or None   # each strategy's evidence
         if status in ("EXECUTE", "EXECUTABLE") and timemachine.settings(cfg)["enabled"] and \
                 not self.store.has_signal(sig["id"]):
             doc = self.timemachine_verdict(sig["symbol"], sig["strategy"], now, cfg)
@@ -1313,7 +1518,7 @@ class Engine:
 
     def _execute_picked(self, sig, now, cfg, s, rc, text):
         sym, side = sig["symbol"], sig["direction"]
-        meta = {k: sig[k] for k in ("timemachine", "oi", "lorentzian") if sig.get(k)}
+        meta = {k: sig[k] for k in ("timemachine", "oi", "lorentzian", "intel") if sig.get(k)}
         if rc != 0:
             return self._reject(sig, "no option passed the pick rules: %s" % (text[-1] if text else "in-chain refused"),
                                 meta or None)
@@ -1348,15 +1553,21 @@ class Engine:
                                                  "in_exit_underlying_stop", "in_exit_check")}
         if x["mode"] == "atr":                              # exits.py's initial stop, no target; sized on it below
             (pstop, rule), ptarget = exits.initial_stop(entry, seed["atr"], x, tick), None
+        if sig["strategy"] == "RUNNER":                     # sized on its index stop: the premium there, by the delta
+            move = sig["entry_underlying"] * float(s.get("stop_pct") or 0.4) / 100
+            d = abs(float(pick.get("delta") or 0.5))
+            pstop, rule = max(tick, round((entry - d * move) / tick) * tick), "RUNNER index stop %.2f %%" % float(s.get("stop_pct") or 0.4)
 
         # in-budget: lots from the max loss, charges included
         ch = smart.read_json(self.p["charges"], {}) or {}
-        z = paper.sizing(entry, pstop, inst, cfg, ch)
+        want, why, acct = self.lot_decision(sig, cfg, now)
+        z = paper.sizing(entry, pstop, inst, lot_cfg(cfg, want, acct["balance"]), ch, acct["free_cash"])
+        meta.update(lots_wanted=want, lots_why=why, account=acct)
         meta.update(lots=z["lots"], sized_by=z["decided"], max_loss_inr=float(z["max_loss"]),
                     risk_inr=float(z["premium_risk"] + z["charges"]), lot_limits=dict(z["limits"]))
-        if z["decided"] == "lot cap":
-            log.info("LOT CAP %s: %s by the other limits, capped to %d lot(s)", sig["id"],
-                     ", ".join("%s %d" % kv for kv in z["limits"] if kv[0] != "lot cap"), z["lots"])
+        log.info("LOTS %s: %d of max %d, bot wants %d (%s); money limits: %s; balance Rs %.0f, free cash Rs %.0f",
+                 sig["id"], z["lots"], lotsmod.user_max(cfg), want, "; ".join(why),
+                 ", ".join("%s %d" % kv for kv in z["limits"] if kv[0] != "lot cap"), acct["balance"], acct["free_cash"])
         if z["lots"] < 1:
             return self._reject(sig, "one lot of %s risks more than the max loss Rs %s (%s)" % (
                 inst.get("tradingsymbol"), z["max_loss"], z["decided"]), meta)
@@ -1674,6 +1885,7 @@ class Engine:
             "stats_today": self.store.stats(today, keys),
             "stats_all_time": self.store.stats(None, keys),
             "unrealized_net": round(sum(t.get("unrealized_net") or 0 for t in opens), 2),
+            "intel": {k: self.intel.get(k) for k in self.symbols(cfg) if self.intel.get(k)},
         }
 
 

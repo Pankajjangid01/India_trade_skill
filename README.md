@@ -29,8 +29,9 @@ trader/                 runtime folder (git-ignored except config.json): session
 
 ## Run it
 
-1. Credentials: create `backend/.env` (git-ignored) with
-   `ANGEL_API_KEY`, `ANGEL_CLIENT_CODE`, `ANGEL_PIN`, `ANGEL_TOTP_SECRET`.
+1. Credentials: `cp backend/.env.example backend/.env` (git-ignored) and fill in
+   `ANGEL_API_KEY`, `ANGEL_CLIENT_CODE`, `ANGEL_PIN`, `ANGEL_TOTP_SECRET`. Every piece of market data (live, Replay,
+   Accuracy Lab) comes from Angel One through these.
 2. Once, in market hours (09:15–15:30 IST), confirm what the account can do:
    ```bash
    cd backend
@@ -168,6 +169,110 @@ checks the neighbor search against a line-by-line transcription of the Pine loop
   within `risk_per_trade_pct` of capital, split at the exchange freeze limit.
 - **P&L:** always (exit − entry) × qty for a bought option, minus brokerage, exchange, SEBI, STT,
   stamp duty and GST from `trader/charges.json` (checked against the broker's calculator by the probe).
+
+## Smart Intelligence (SMART) — `backend/app/intel.py`
+
+One deterministic decision engine, the same code live (every closed 1-minute bar) and in Replay / the Accuracy Lab.
+All inputs are Angel One data; a layer whose data is missing says "unavailable" and its weight goes to the others.
+
+- **Pre-market (09:00–09:15):** previous day's high / low / close, pivots and CPR, 20-day trend, the gap of the
+  indicative price, India VIX → a bullish / bearish / neutral bias with scenarios. A bias only: the live tape overrides it.
+- **No fixed wait:** the previous day's bars seed every timeframe, so a 15-minute trend exists at 09:16. Setups:
+  `OPENING_DRIVE` (1m, 09:17–09:40), `BREAK_RETEST` (1m, of the opening range / PDH / PDL / pivots), `MOMENTUM_1M`,
+  `PULLBACK_5M`, `VWAP_RECLAIM` (5m), `TREND_15M` (15m). 15m gives direction, 5m the setup, 1m the timing.
+- **Order flow (near-month futures, SnapQuote):** live, the feed splits every tick's traded volume by the tick rule
+  (uptick = aggressive buyer, downtick = seller) into `book_1m` with the order book's total buy / sell quantity;
+  replayed days use a candle proxy (close location × volume) and say so. Delta 5 / 15 min, cumulative delta, delta /
+  price divergence, absorption, RVOL, book imbalance. **Vetoes:** delta clearly against, absorption against, divergence
+  against, and a 1-minute entry without order-flow support.
+- **OI:** futures OI over 5 and 15 minutes (long build-up / short covering / short build-up / long unwinding; getOIData
+  in Replay), the option chain's PCR and walls from OI_PCR's records.
+- **Score 0–100** (structure 20, order flow 20, OI 20, trend 15, volume 10, walls 10, ML 5) with every reason, an
+  invalidation and beginner explanations (Learning mode). Other vetoes: the 15m trend strongly against, no room for the
+  minimum move to the next level, a choppy tape, a stop over max risk, both directions scoring alike (conflict).
+- **Every strategy is confirmed:** ORB / EMA_PULLBACK / EMA_ORB / OI_PCR / LORENTZIAN signals get the same score and
+  are rejected under `intel.confirm_min_score` (55) or on a veto (`intel.confirm_strategies`).
+- **Minimum move, not a target:** NIFTY 15, SENSEX 30, BANKNIFTY 35 points (`intel.min_move_*`) is a room filter and a
+  milestone. Exits stay the existing trailing machinery (ATR trail, break-even, trend exit). On top, for every strategy,
+  the **points lock**: once the index has moved `lock_at_mult` × the minimum move, the index stop goes to entry +
+  `lock_keep_mult` × it and then trails by `lock_trail_mult` × it (it only ever raises the stop). SMART also keeps its
+  index structure stop.
+- Settings: Settings → Smart Intelligence (config `intel`), SMART's paper-trade settings under strategies.
+
+## Replay — `backend/app/replay.py`, page Replay
+
+Any past trading day, minute by minute, at 1x–60x or max speed (pause, +1 minute, stop): Angel One 1-minute index bars
+of the day and the day before, daily candles, VIX, the near-month futures' 1-minute volume and getOIData OI (Angel keeps
+history of listed contracts only: older days have no futures data and say so), and the option chain records if the live
+engine kept that day. The bot never sees a later bar. Signals go through `paper.gate`, trades through the same exits,
+1 to 3 lots. Angel One keeps no candles of expired options, so the premium is priced by Black-Scholes on the real index:
+IV = the previous day's India VIX (x 1.15 for BANKNIFTY), the contract's real time to expiry (15:30 of its expiry day,
+so theta and gamma grow into expiry), the strike nearest the middle of `options.delta_min..delta_max` (the live pick's
+rule), and on an expiry day the next expiry (`options.expiry_day_contract` "next", the default, also used live; "same"
+keeps the day's own contract until `session.expiry_day_last_entry`). Expiry dates are holiday-adjusted from Angel One's
+own daily candles. 0.4 % spread, real charges. Replay trades are kept apart from the live paper record.
+
+## Accuracy Lab — page Accuracy Lab
+
+Every enabled strategy replayed over the last N trading days (up to 250): at 1, 2 and 3 lots; train (first 60 % of the
+days) vs test; random N-day windows (5 to 120 days, random starts: worst / median win rate, share of windows at 70 %+);
+per index, per SMART setup, expiry vs other days; win rate = net > ₹0 after charges. **Optimize** tries 18 settings per
+strategy (points lock arm / keep, trail, trend filter), each strategy choosing its own on the train days (the highest
+win rate that still nets money with PF ≥ 1.1 and 10+ trades), shown on the test days; **Apply** saves them to the
+strategies' settings. The page also shows the one-year run the defaults were chosen on (`backend/app/benchmark.json`).
+
+### Per-strategy exits and filters (defaults from a one-year Angel One replay)
+
+Every strategy has `lock_on`, `lock_at_mult`, `lock_keep_mult`, `lock_trail_mult` (the points lock), `max_loss_mult`
+(an index stop that many minimum moves from the entry; 0 = only the strategy's own stop) and `trend_filter`
+(off / 5m / 15m: no trade against that trend). One year, 2026-01-09..2026-12-24, NIFTY + BANKNIFTY + SENSEX
+(705 sessions), the shipped defaults:
+
+| Strategy | Trades | Win rate | PF | Net 1 lot | 2 lots | 3 lots | Train / test win rate |
+|---|---|---|---|---|---|---|---|
+| SMART (NIFTY, SENSEX) | 39 | 84.6 % | 1.36 | +₹1,591 | +₹3,182 | +₹4,772 | 88 % / 79 % |
+| ORB | 137 | 78.1 % | 1.61 | +₹13,728 | +₹27,457 | +₹41,185 | 74 % / 85 % |
+| LORENTZIAN | 96 | 75.0 % | 1.09 | +₹1,565 | +₹3,129 | +₹4,694 | 66 % / 86 % |
+
+Off by default: EMA_PULLBACK (478 trades, 70.7 % winners but PF 0.55 with the best settings found) and EMA_ORB
+(23 trades, PF 0.74). OI_PCR cannot be replayed: Angel One serves no past option chains. Futures volume / OI (the order
+flow and OI layers) exist for about the last three months only. Short windows vary: e.g. ORB's median 20-day win rate is
+79 % but its worst 50 %. The premium is a model; past results do not promise future ones.
+
+### Lots, the account balance and the rupee profit lock
+
+- **Lots — the bot decides** (`backend/app/lots.py`). Settings › Account › *Max lots per trade* (1–3; the hard cap is 3)
+  is a ceiling, not a target. Each trade risks at most *max loss per trade* % of the **current balance**
+  (capital + every closed paper trade's net P&L), divided by that trade's real loss per lot at its stop (premium + charges);
+  the capital cap % and the free cash (balance − premium in open trades) can only lower it. After 2 losses in a row, or once
+  half the daily loss limit is used, it drops to 1 lot; under 95 % of the capital it takes one lot fewer. *Lot sizing: fixed*
+  asks for the maximum every time (the same money limits apply). Every trade's reasons are in its signal meta / the Replay tooltip.
+- One year (2026-01-09..12-24, ₹5,00,000, all three strategies together): max 1 lot +₹18,355 (max DD ₹8,262), max 2
+  +₹38,716 (DD ₹15,420), auto with max 3 +₹52,408 (DD ₹20,953; 52 trades at 1 lot, 100 at 2, 119 at 3). Win rate 78.2 % at every
+  size. Sizing up on the 15-minute trend / ADX was tested and gave less net for the same drawdown, so it is not used.
+- **Profit lock (₹ per lot)** — Settings › Profit lock: once a trade's net (after charges, at the bid) reaches
+  `exit.profit_lock_rs_per_lot` (default ₹200, 0 = off) per lot, it closes if it falls back to the kept share of its best:
+  `profit_lock_keep_pct` (40 %) at the lock, rising to `profit_lock_keep_max_pct` (80 %) once the best is
+  `profit_lock_ramp_x` (6) times the lock (smart lock). Exit reason `PROFIT_LOCK`. One year, auto lots: 80.4 % winners,
+  PF 1.69, +₹60,265 (₹500 / 50 % flat: 79.3 %, PF 1.73, +₹64,092). Works alongside the stop-loss, ATR trail and points lock.
+- **Help in the UI**: every (i) icon explains a term; *Guide & help* in the menu lists the pages, the strategies and a glossary.
+
+### RUNNER — trend-day runner (off by default)
+
+Once the index has moved `move_pct` (0.5 %) from the day's open, a 5-minute close at a new day high (low), beyond the
+day's average typical price with that average rising (falling) over `slope_bars` (6) bars, from `start_after` (10:15),
+one a day. Index stop `stop_pct` (0.4 %), then the stop follows the best price at `trail_pct` (0.3 %) once that far in
+profit; held to the flat-by time. No intelligence confirm, no ATR / points / rupee locks; lots sized on its index stop.
+One year (model premium, 1 lot): 378 trades, 49.5 % winners, PF 1.44, +₹1,71,605, max drawdown ₹36,426 (train PF 1.33,
+test PF 1.64). With the three scalpers: 627 trades, 63 % winners, PF 1.59. The premium is modelled over hours (IV held
+at the previous day's VIX), so judge it live before relying on it.
+
+### Price action at support / resistance (every strategy)
+
+`intel.price_action`: on the last closed 1-minute bar and the 5-minute bar so far, a level (PDH/PDL/PDC, CPR, pivots,
+opening range, day high/low) that was touched and held with a wick of 55 %+ of the bar adds to the structure score
+(`pa_bonus`, on); a level ahead that rejected price can veto (`pa_veto`, off: the room veto already keeps trades off
+levels ahead, and the veto only dropped one winner in a year).
 
 ## Signals and the 14:00 entry cutoff
 

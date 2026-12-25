@@ -11,6 +11,10 @@ import { PositionsPage } from "./pages/Positions";
 import { BacktestPage } from "./pages/Backtest";
 import { SkillsPage } from "./pages/Skills";
 import { LorentzianPage } from "./pages/Lorentzian";
+import { IntelligencePage } from "./pages/Intelligence";
+import { ReplayPage } from "./pages/Replay";
+import { AccuracyLabPage } from "./pages/AccuracyLab";
+import { GuidePage } from "./pages/Guide";
 
 const loadState = () =>
   api.state().then(useTraderStore.getState().setSnap).catch(() => useTraderStore.getState().setSocket("disconnected"));
@@ -67,12 +71,16 @@ export default function App() {
       <Routes>
         <Route element={<Layout />}>
           <Route path="/" element={<Dashboard />} />
+          <Route path="/intel" element={<IntelligencePage />} />
+          <Route path="/replay" element={<ReplayPage />} />
+          <Route path="/lab" element={<AccuracyLabPage />} />
           <Route path="/signals" element={<SignalsPage />} />
           <Route path="/positions" element={<PositionsPage />} />
           <Route path="/lorentzian" element={<LorentzianPage />} />
           <Route path="/backtest" element={<BacktestPage />} />
           <Route path="/skills" element={<SkillsPage />} />
           <Route path="/settings" element={<SettingsPage />} />
+          <Route path="/guide" element={<GuidePage />} />
         </Route>
       </Routes>
     </BrowserRouter>
